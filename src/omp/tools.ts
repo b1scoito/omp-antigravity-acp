@@ -8,6 +8,7 @@
  * the card live (see `liveBridge`).
  */
 
+import { PLAN_RESULT_PHASE } from "./todos.ts";
 import { readFileSync, statSync } from "node:fs";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { editDiffString } from "@oh-my-pi/pi-natives";
@@ -306,8 +307,8 @@ function stepsResult(event: ToolEvent): ToolResultMessage {
 		content: [{ type: "text", text: tasks.map(t => `[${t.status === "completed" ? "x" : t.status === "in_progress" ? ">" : " "}] ${t.content}`).join("\n") }],
 		isError: event.status === "failed",
 		timestamp: Date.now(),
-		// `view` here: the session's todo list follows Antigravity's plan through the host bridge (`liveBridge`).
-		details: { op: "view", phases: [{ name: "Antigravity plan", tasks }] },
+		// `view` here: the plan updates the session's todo list through the host bridge (`liveBridge`, todos.ts).
+		details: { op: "view", phases: [{ name: PLAN_RESULT_PHASE, tasks }] },
 	};
 }
 

@@ -19,6 +19,7 @@ import { answerPrompt, askUser } from "./ask.ts";
 import { BackgroundWait } from "./background.ts";
 import { buildHandoff, extractInput, historyBefore, isJobNotice, unseenMessages, userBlocks } from "./input.ts";
 import { liveBridge } from "./live-settle.ts";
+import { mergePlan, todoState } from "./todos.ts";
 import { askResult } from "./tools.ts";
 import { createPermissionAsker } from "./permissions.ts";
 import { MessageWriter } from "./writer.ts";
@@ -102,6 +103,8 @@ interface Detached {
  */
 /** Per runtime pool: the provider is re-registered whenever the roster changes. */
 const DETACHED = new WeakMap<SessionManager, Map<string, Detached>>();
+/** Antigravity's newest plan per OMP session, before its results reach the transcript. */
+const PLANS = new WeakMap<SessionManager, Map<string, string[]>>();
 /** Streaming replies that can take steering now, per OMP session. */
 const STEERABLE = new WeakMap<SessionManager, Map<string, (blocks: ContentBlock[]) => boolean>>();
 
@@ -130,6 +133,7 @@ function steeringKey(block: ContentBlock): string | undefined {
 export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConfig["streamSimple"]> {
 	const detached = registry(DETACHED, deps.manager);
 	const steerable = registry(STEERABLE, deps.manager);
+	const plans = registry(PLANS, deps.manager);
 	return (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 		const stream = deps.createStream();
 		const sessionId = options?.sessionId;
@@ -146,7 +150,13 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 			toolRendering: config?.toolRendering ?? "native",
 			executedMarker: deps.executedMarker,
 			onToolResult: options?.cursorOnToolResult,
-			live: liveBridge(options),
+			live: liveBridge(options, plan => {
+				// The plan updates the session's list (todos.ts); it never replaces it.
+				const state = todoState(branchOf(ctx));
+				const previous = (sessionId && plans.get(sessionId)) || state.previousPlan;
+				if (sessionId) plans.set(sessionId, plan.map(task => task.content));
+				return mergePlan(state.latest, plan, previous).flatMap(phase => phase.tasks);
+			}),
 			onStatus: text => ctx?.ui.setWorkingMessage(text),
 		});
 
@@ -351,6 +361,14 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 	};
 }
 
+function branchOf(ctx: ExtensionContext | undefined): readonly unknown[] {
+	try {
+		return ctx?.sessionManager.getBranch() ?? [];
+	} catch {
+		return [];
+	}
+}
+
 /** Workspace roots besides cwd (`/add-dir`, `--add-dir`); the live session manager has them. */
 function workspaceDirectories(ctx: ExtensionContext | undefined): string[] {
 	const manager: unknown = ctx?.sessionManager;
@@ -361,13 +379,7 @@ function workspaceDirectories(ctx: ExtensionContext | undefined): string[] {
 
 /** The Antigravity conversation an OMP session was imported from (OMP's `foreign_session_import` entry). */
 function importedConversation(ctx: ExtensionContext | undefined, cwd: string): AgyPayload | undefined {
-	let branch: readonly unknown[];
-	try {
-		branch = ctx?.sessionManager.getBranch() ?? [];
-	} catch {
-		return undefined;
-	}
-	for (const entry of branch) {
+	for (const entry of branchOf(ctx)) {
 		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "foreign_session_import" || !isRecord(entry.data)) continue;
 		const { source, sourceId, sourceCwd } = entry.data;
 		if (source !== "agy" || typeof sourceId !== "string" || (sourceCwd !== undefined && sourceCwd !== cwd)) return undefined;

@@ -22,6 +22,7 @@ import { registerCommands } from "./omp/commands.ts";
 import { PROVIDER_ID } from "./omp/ids.ts";
 import { ompMcpServers } from "./omp/mcp.ts";
 import { syncSessionInfo } from "./omp/session-info.ts";
+import { todoState } from "./omp/todos.ts";
 import { agyUsageProvider } from "./omp/usage.ts";
 import { applyProviderIcon } from "./omp/icon.ts";
 import { agyLogin } from "./omp/login.ts";
@@ -157,6 +158,13 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		track(ctx);
 		if (ctx.agent?.kind === "sub") return;
 		applyProviderIcon(ctx, state.stateDir);
+		try {
+			if (todoState(ctx.sessionManager.getBranch()).restorable) {
+				ctx.ui.notify("An Antigravity plan replaced this session's todo list (fixed in this version). Run /antigravity todos to restore the full list.", "warning");
+			}
+		} catch {
+			// The notice is a convenience; the command works without it.
+		}
 		if (state.startupDiscovery) return;
 		let config;
 		try {

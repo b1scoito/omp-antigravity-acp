@@ -22,14 +22,14 @@ export interface LiveBridge {
 	/** End a call's card with its result. */
 	settle(result: ToolResultMessage): void;
 	/**
-	 * Antigravity's plan becomes this OMP session's todo list (the HUD and `todo` state follow it, and
-	 * it survives reloads), like OMP's Cursor provider mirrors Cursor's server-owned todos; the card
-	 * ends with it.
+	 * Antigravity's plan updates this OMP session's todo list (the HUD and `todo` state follow, and
+	 * reloads keep it), the way OMP's Cursor provider mirrors Cursor's server-owned todos; the card
+	 * ends with it. `listFor` turns the plan into the whole list to commit (todos.ts).
 	 */
-	todos(tasks: TodoTask[], result: ToolResultMessage): void;
+	todos(plan: TodoTask[], result: ToolResultMessage): void;
 }
 
-export function liveBridge(options: unknown): LiveBridge | undefined {
+export function liveBridge(options: unknown, listFor: (plan: TodoTask[]) => TodoTask[] = plan => plan): LiveBridge | undefined {
 	if (!isRecord(options)) return undefined;
 	const loaded = options.cursorExecHandlers;
 	const load = options.loadCursorExecHandlers;
@@ -50,9 +50,9 @@ export function liveBridge(options: unknown): LiveBridge | undefined {
 			withHandlers(handlers => {
 				if (typeof handlers.editSettled === "function") handlers.editSettled(result);
 			}),
-		todos: (tasks, result) =>
+		todos: (plan, result) =>
 			withHandlers(handlers => {
-				if (typeof handlers.todoSync === "function") handlers.todoSync({ todos: tasks, merged: false }, result.toolCallId, null, "update");
+				if (typeof handlers.todoSync === "function") handlers.todoSync({ todos: listFor(plan), merged: false }, result.toolCallId, null, "update");
 				else if (typeof handlers.editSettled === "function") handlers.editSettled(result);
 			}),
 	};

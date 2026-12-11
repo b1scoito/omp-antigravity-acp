@@ -85,7 +85,7 @@ Antigravity's tool calls are shown with OMP's own tool cards:
 | `read_file` | read, with the line range |
 | `edit_file`, `write_file` in append mode | edit, with a diff |
 | `write_file` | write |
-| `update_steps` | todo: Antigravity's plan is this session's todo list (HUD and `todo` state) |
+| `update_steps` | todo: Antigravity's plan updates this session's todo list (steps matching a task set its status; its other steps go under `Tasks`) |
 | `ask_question` | OMP's ask dialog; the answer continues the reply |
 | `manage_task`, `manage_subagents`, `swarm` | read of `proc://` (status, list) or write to `proc://<id>/kill`, as OMP's agents manage background jobs (`swarm add` shows as task) |
 | `invoke_subagent`, `schedule` | task |
@@ -115,6 +115,7 @@ These calls run inside Antigravity. OMP displays them and never runs them itself
 | `/antigravity doctor` | Write a diagnostics report to `~/.omp/agent/antigravity-acp/doctor.md`. |
 | `/antigravity restart` | Stop the Antigravity processes. They start again on the next message. |
 | `/antigravity logout` | Sign out of Antigravity (`agy logout`). `/login` signs in again. |
+| `/antigravity todos` | Restore a todo list that version 0.2.0 replaced with Antigravity's plan. |
 
 ### Sessions
 

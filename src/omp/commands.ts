@@ -13,6 +13,7 @@ import { buildChildEnv } from "../runtime/process.ts";
 import { listCliModels, probeAgyVersion, resolveAgyBinary, runAgyCommand as runAgyCli } from "../runtime/binary.ts";
 import { join } from "node:path";
 import { startDelegate } from "./agent-hub.ts";
+import { todoState } from "./todos.ts";
 import { PROVIDER_ID } from "./ids.ts";
 import { type ExtensionState, sessionIdOf } from "./state.ts";
 
@@ -38,6 +39,7 @@ const SUBCOMMANDS: Subcommand[] = [
 	{ name: "doctor", description: "Diagnostics report" },
 	{ name: "restart", description: "Stop Antigravity runtimes (they restart on next use)" },
 	{ name: "logout", description: "Sign out of Antigravity (agy logout)" },
+	{ name: "todos", description: "Restore the todo list Antigravity's plan replaced (0.2.0)" },
 ];
 
 const ESCALATING_MODES_CONFIRM = "This mode lets Antigravity approve actions itself (its own rules decide what still asks). Continue?";
@@ -118,6 +120,8 @@ async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionC
 		}
 		case "logout":
 			return logout(state, ctx);
+		case "todos":
+			return restoreTodos(pi, ctx);
 		case "model":
 		case "models":
 			return selectModel(pi, state, ctx, rest);
@@ -153,6 +157,24 @@ async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionC
 		default:
 			throw new AgyError("protocol", `Unknown subcommand "${sub}"`);
 	}
+}
+
+/**
+ * Version 0.2.0 replaced the session's todo list with Antigravity's plan (at most 12 steps). The
+ * list before that is still on the branch: put it back, with the plan's progress merged in.
+ */
+async function restoreTodos(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
+	const { restorable } = todoState(ctx.sessionManager.getBranch());
+	if (!restorable) {
+		ctx.ui.notify("The todo list was not replaced by an Antigravity plan; nothing to restore.", "info");
+		return;
+	}
+	if (!ctx.isIdle()) throw new AgyError("busy", "Wait for the current reply to finish, then run /antigravity todos again.");
+	const count = restorable.reduce((sum, phase) => sum + phase.tasks.length, 0);
+	pi.appendEntry("user_todo_edit", { phases: restorable });
+	// OMP reads the todo list from the branch when it loads the session.
+	await ctx.reload();
+	ctx.ui.notify(`Restored the todo list: ${count} tasks in ${restorable.length} phases.`, "info");
 }
 
 /** The official `agy logout`: Antigravity forgets its saved sign-in; OMP's `/login` signs in again. */
