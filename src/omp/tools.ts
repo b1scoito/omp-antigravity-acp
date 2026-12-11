@@ -337,7 +337,13 @@ const MANAGEMENT_TOOLS: Record<string, true> = { manage_task: true, manage_subag
  * card is a read. Antigravity names a task by id only, so a task's command is the newest command of
  * this reply still running (it runs long commands in the background).
  */
-function managementResult(event: ToolEvent, toolName: string, running: readonly string[]): ToolResultMessage {
+/** A command of this reply still running. */
+export interface RunningCommand {
+	command: string;
+	startedAt: number;
+}
+
+function managementResult(event: ToolEvent, toolName: string, running: readonly RunningCommand[]): ToolResultMessage {
 	const input = isRecord(event.rawInput) ? event.rawInput : {};
 	const output = event.output?.trim() ?? "";
 	const failed = event.status === "failed";
@@ -346,11 +352,19 @@ function managementResult(event: ToolEvent, toolName: string, running: readonly 
 	if (toolName === "read" && event.name === "manage_task") {
 		const id = shortTaskId(stringField(input, ["TaskId"]));
 		if (id && action !== "list") {
-			const command = running.at(-1);
-			const job: ProcJob = { id, type: "bash", status: failed ? "failed" : command ? "running" : "completed", label: command ?? id, durationMs: 0, ...(output ? { resultText: output } : {}) };
+			const newest = running.at(-1);
+			const job: ProcJob = {
+				id,
+				type: "bash",
+				status: failed ? "failed" : newest ? "running" : "completed",
+				label: newest?.command ?? id,
+				durationMs: newest ? Date.now() - newest.startedAt : 0,
+				...(output ? { resultText: output } : {}),
+			};
 			return { ...base, content: [{ type: "text", text: output || `${id}: ${job.status}` }], details: { proc: { job, ...(output ? { log: output } : {}) } } };
 		}
-		const jobs: ProcJob[] = running.map((command, i) => ({ id: `task-${i + 1}`, type: "bash", status: "running", label: command, durationMs: 0 }));
+		const now = Date.now();
+		const jobs: ProcJob[] = running.map((r, i) => ({ id: `task-${i + 1}`, type: "bash", status: "running", label: r.command, durationMs: now - r.startedAt }));
 		return { ...base, content: [{ type: "text", text: output || (jobs.length ? jobs.map(j => `${j.id} ${j.label}`).join("\n") : "No background tasks.") }], ...(output ? {} : { details: { proc: { jobs } } }) };
 	}
 	return { ...base, content: [{ type: "text", text: output || (failed ? "Failed" : toolName === "write" ? "Done" : "No output") }] };
@@ -395,7 +409,7 @@ export function commandOutputText(raw: string): string {
 }
 
 /** `running`: commands of this reply still running (for background-task checks). */
-export function toOmpToolResult(event: ToolEvent, toolName: string, running: readonly string[] = []): ToolResultMessage {
+export function toOmpToolResult(event: ToolEvent, toolName: string, running: readonly RunningCommand[] = []): ToolResultMessage {
 	if (event.name && MANAGEMENT_TOOLS[event.name] && toolName !== "task") return managementResult(event, toolName, running);
 	if (toolName === "web_search") return searchResult(event);
 	if (toolName === "task" || toolName === "eval" || event.name === "send_message" || event.name === "define_subagent") return textResult(event, toolName);

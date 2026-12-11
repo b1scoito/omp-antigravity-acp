@@ -54,7 +54,7 @@ describe("redaction", () => {
 			expect(text).not.toContain("ignored");
 			// Windows has no POSIX modes (files are private through the user profile ACL).
 			if (process.platform !== "win32") expect(statSync(sink.path).mode & 0o777).toBe(0o600);
-			expect(statSync(dir.path).mode & 0o777).toBe(0o700);
+			if (process.platform !== "win32") expect(statSync(dir.path).mode & 0o777).toBe(0o700);
 		} finally {
 			dir.cleanup();
 		}

@@ -448,7 +448,7 @@ describe("MessageWriter", () => {
 			["read", { path: "proc://task-2" }],
 		]);
 		expect(results.map(r => r.toolName)).toEqual(["read", "bash"]);
-		expect(results[0]?.details).toEqual({ proc: { job: { id: "task-2", type: "bash", status: "running", label: "sleep 8; echo hi", durationMs: 0 } } });
+		expect(results[0]?.details).toEqual({ proc: { job: { id: "task-2", type: "bash", status: "running", label: "sleep 8; echo hi", durationMs: expect.any(Number) } } });
 	});
 
 	test("results settle their cards live through the host's provider-execution bridge", async () => {
