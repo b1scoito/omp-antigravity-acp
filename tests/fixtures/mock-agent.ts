@@ -139,6 +139,9 @@ class RpcFailure extends Error {
 	}
 }
 
+/** Notifications sent right after the response of the request being handled. */
+const afterResponse: Array<() => Promise<void>> = [];
+
 function notify(sessionId: string, update: unknown): Promise<void> {
 	return write({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
 }
@@ -213,7 +216,8 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 			const sessionId = `mock-${++sessionCounter}`;
 			const state = newState();
 			sessions.set(sessionId, state);
-			setTimeout(() => void notify(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1048576 }), 5);
+			// Like agy: the context usage follows the session/new response (never a later prompt's).
+			afterResponse.push(() => notify(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1048576 }));
 			return setup(sessionId, state);
 		}
 		case "session/resume":
@@ -325,6 +329,7 @@ async function onMessage(message: Record<string, unknown>): Promise<void> {
 		schedule(async () => {
 			try {
 				await write({ jsonrpc: "2.0", id, result: await handle(method, params) });
+				for (const send of afterResponse.splice(0)) await send();
 			} catch (error) {
 				const code = error instanceof RpcFailure ? error.code : -32603;
 				await write({ jsonrpc: "2.0", id, error: { code, message: (error as Error).message } });
