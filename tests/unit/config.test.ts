@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_CONFIG, loadConfig, processFingerprint } from "../../src/config/schema.ts";
+import { defaultAgyLocation, resolveAgyBinary } from "../../src/runtime/binary.ts";
 import { authHint, buildAcpArgs, buildChildEnv } from "../../src/runtime/process.ts";
 import { tempDir } from "../helpers.ts";
 
@@ -101,5 +102,21 @@ describe("config", () => {
 			{ PATH: "/bin", HOME: "/h", PI_CODING_AGENT_DIR: "/x", OMP_TOKEN: "t", SECRET_THING: "s", GEMINI_API_KEY: "k" },
 		);
 		expect(env).toEqual({ PATH: "/bin", HOME: "/h", GEMINI_API_KEY: "k", AGY_CLI_DISABLE_AUTO_UPDATE: "1" });
+	});
+});
+
+describe("agy executable", () => {
+	test("falls back to the official installer's location for each platform", () => {
+		expect(defaultAgyLocation("darwin", {}, "/Users/me")).toBe(join("/Users/me", ".local", "bin", "agy"));
+		expect(defaultAgyLocation("linux", {}, "/home/me")).toBe(join("/home/me", ".local", "bin", "agy"));
+		expect(defaultAgyLocation("win32", { LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" }, "C:\\Users\\me")).toBe(
+			join("C:\\Users\\me\\AppData\\Local", "agy", "bin", "agy.exe"),
+		);
+	});
+
+	test("a configured path is used as given and must be an existing executable", () => {
+		const resolved = resolveAgyBinary(process.execPath);
+		expect(resolved.source).toBe("config");
+		expect(() => resolveAgyBinary(join(tempDir().path, "agy"))).toThrow("is not an executable file");
 	});
 });

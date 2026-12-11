@@ -1,20 +1,36 @@
 /**
  * Explicit executable resolution. The extension never downloads, patches or substitutes a runtime:
- * it uses the configured absolute path, else the first `agy` on PATH, resolved to its real path.
+ * it uses the configured absolute path, else the first `agy` on PATH, else the official installer's
+ * default location, resolved to its real path.
  */
 
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { AgyError } from "../acp/errors.ts";
 
 export interface ResolvedBinary {
-	/** Path as configured or found on PATH. */
+	/** Path as configured, found on PATH or at the installer's default location. */
 	path: string;
 	/** Symlink-resolved path that is executed. */
 	realPath: string;
-	source: "config" | "PATH";
+	source: "config" | "PATH" | "default location";
 }
 
-export function resolveAgyBinary(configured: string | undefined, pathEnv = process.env.PATH ?? ""): ResolvedBinary {
+/**
+ * Where the official installer puts `agy` (https://antigravity.google/docs/getting-started):
+ * `~/.local/bin/agy` on macOS and Linux, `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows. Used when
+ * OMP's environment does not have that directory on PATH (e.g. launched from a desktop app).
+ */
+export function defaultAgyLocation(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+	if (platform === "win32") return join(env.LOCALAPPDATA ?? join(home, "AppData", "Local"), "agy", "bin", "agy.exe");
+	return join(home, ".local", "bin", "agy");
+}
+
+export const AGY_INSTALL_HINT =
+	"Install it first (https://antigravity.google/docs/getting-started): `curl -fsSL https://antigravity.google/cli/install.sh | bash` on macOS and Linux, `irm https://antigravity.google/cli/install.ps1 | iex` in Windows PowerShell. Then sign in with `agy login`, or set \"agyPath\" in the global config.";
+
+export function resolveAgyBinary(configured: string | undefined, pathEnv = process.env.PATH ?? process.env.Path ?? ""): ResolvedBinary {
 	let candidate: string | undefined;
 	let source: ResolvedBinary["source"];
 	if (configured) {
@@ -23,11 +39,12 @@ export function resolveAgyBinary(configured: string | undefined, pathEnv = proce
 	} else {
 		candidate = Bun.which("agy", { PATH: pathEnv }) ?? undefined;
 		source = "PATH";
+		if (!candidate && existsSync(defaultAgyLocation())) {
+			candidate = defaultAgyLocation();
+			source = "default location";
+		}
 		if (!candidate) {
-			throw new AgyError(
-				"runtime-unavailable",
-				"The Antigravity CLI (`agy`) was not found on PATH. Install it from https://antigravity.google/docs/cli or set \"agyPath\" in the global config.",
-			);
+			throw new AgyError("runtime-unavailable", `The Antigravity CLI (\`agy\`) was not found on PATH or at ${defaultAgyLocation()}. ${AGY_INSTALL_HINT}`);
 		}
 	}
 	let realPath: string;

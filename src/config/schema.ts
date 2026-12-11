@@ -11,7 +11,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { ALL_CATEGORIES, type DiagnosticCategory } from "../diagnostics/redact.ts";
 import { isRecord } from "../util/guards.ts";
 
@@ -190,7 +190,7 @@ function applyLayer(base: AgyConfig, layer: Record<string, unknown>, path: strin
 	const next: AgyConfig = { ...base, timeouts: { ...base.timeouts }, diagnostics: { ...base.diagnostics } };
 
 	if (layer.agyPath !== undefined) {
-		if (typeof layer.agyPath !== "string" || !layer.agyPath.startsWith("/")) {
+		if (typeof layer.agyPath !== "string" || !isAbsolute(layer.agyPath)) {
 			throw new ConfigError(`${path}: "agyPath" must be an absolute path`);
 		}
 		next.agyPath = layer.agyPath;

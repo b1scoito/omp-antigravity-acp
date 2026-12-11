@@ -6,7 +6,8 @@
  * grants) asks.
  */
 
-import { resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve, sep } from "node:path";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgBashPatterns } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -66,7 +67,10 @@ const TIER_RANK: Record<Tier, number> = { read: 0, write: 1, exec: 2 };
 const MODE_MAX_TIER: Record<string, Tier> = { "always-ask": "read", "always-ask-cached": "read", write: "write", yolo: "exec" };
 
 function within(folder: string, target: string): boolean {
-	return target === folder || target.startsWith(folder.endsWith(sep) ? folder : `${folder}${sep}`);
+	// Windows and macOS file systems are case-insensitive by default; matching more is the safe side.
+	const f = process.platform === "linux" ? folder : folder.toLowerCase();
+	const t = process.platform === "linux" ? target : target.toLowerCase();
+	return t === f || t.startsWith(f.endsWith(sep) ? f : `${f}${sep}`);
 }
 
 /** Paths the call touches; a command without paths runs in the session's directory. */
@@ -82,7 +86,7 @@ export function decideApproval(request: RequestPermissionRequest, cwd: string, c
 	const policy = config.policies[tool];
 	if (policy === "deny") return "deny";
 	if (config.restrictedFolders.length > 0) {
-		const folders = config.restrictedFolders.map(f => resolve(cwd, f.startsWith("~/") ? `${process.env.HOME ?? ""}${f.slice(1)}` : f));
+		const folders = config.restrictedFolders.map(f => resolve(cwd, f === "~" || f.startsWith("~/") || f.startsWith("~\\") ? join(homedir(), f.slice(1)) : f));
 		if (touchedPaths(request, cwd).some(p => folders.some(f => within(f, p)))) return "prompt";
 	}
 	if (policy === "allow" || policy === "prompt") return policy;
