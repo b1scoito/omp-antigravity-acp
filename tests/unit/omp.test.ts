@@ -357,9 +357,14 @@ describe("MessageWriter", () => {
 			"task",
 			{ tasks: [{ name: "fix-1", agent: "swarm", task: "Fix tests\n\nunit" }, { name: "fix-2", agent: "swarm", task: "Fix tests\n\ne2e" }] },
 		]);
-		expect(call("swarm", { action: "status" })).toEqual(["wait", { swarm: "status" }]);
-		expect(call("manage_subagents", { Action: "kill", ConversationIds: ["c1"] })).toEqual(["wait", { ids: ["c1"] }]);
-		expect(call("schedule", { Prompt: "check CI", CronExpression: "*/5 * * * *" })).toEqual(["wait", { schedule: "cron */5 * * * *: check CI" }]);
+		expect(call("swarm", { action: "status" })).toEqual(["read", { path: "proc://" }]);
+		expect(call("swarm", { action: "kill", name: "fix-1" })).toEqual(["write", { path: "proc://fix-1/kill", content: "" }]);
+		expect(call("manage_subagents", { Action: "kill", ConversationIds: ["c1"] })).toEqual(["write", { path: "proc://c1/kill", content: "" }]);
+		expect(call("manage_subagents", { Action: "list" })).toEqual(["read", { path: "proc://" }]);
+		expect(call("manage_task", { Action: "kill", TaskId: "conv/task-2" })).toEqual(["write", { path: "proc://task-2/kill", content: "" }]);
+		expect(call("manage_task", { Action: "send_input", TaskId: "conv/task-2", Input: "y" })).toEqual(["write", { path: "proc://task-2", content: "y" }]);
+		expect(call("manage_task", { Action: "list" })).toEqual(["read", { path: "proc://" }]);
+		expect(call("schedule", { Prompt: "check CI", CronExpression: "*/5 * * * *" })).toEqual(["task", { name: "schedule", agent: "timer", task: "cron */5 * * * *: check CI" }]);
 		expect(call("send_message", { Recipient: "conv-1", Message: "hi" })).toEqual(["write", { path: "agent://conv-1", content: "hi" }]);
 		expect(call("define_subagent", { Name: "rev", Description: "Reviews", SystemPrompt: "Be strict." })).toEqual([
 			"write",
@@ -367,7 +372,7 @@ describe("MessageWriter", () => {
 		]);
 	});
 
-	test("management results become job tiles; searches carry their answer", () => {
+	test("management results keep Antigravity's text; searches carry their answer", () => {
 		const { w, results } = writer();
 		const start = (id: string, name: string, rawInput: Record<string, unknown>): ToolEvent => ({ id, phase: "start", title: name, kind: "other", name, status: "in_progress", rawInput, paths: [] });
 		for (const event of [
@@ -378,10 +383,10 @@ describe("MessageWriter", () => {
 			w.tool(event);
 			w.tool({ ...event, phase: "end", status: "completed", output: event.name === "search_web" ? "Bun is a runtime." : "" });
 		}
-		expect(results.map(r => r.details)).toEqual([
-			{ jobs: [{ id: "c1", type: "task", status: "cancelled", label: "c1", durationMs: 0 }] },
-			{ jobs: [{ id: "schedule", type: "task", status: "running", label: "in 60s: check CI", durationMs: 0 }] },
-			{ response: { provider: "antigravity", answer: "Bun is a runtime.", searchQueries: ["bun"] } },
+		expect(results.map(r => [r.toolName, r.content, r.details])).toEqual([
+			["write", [{ type: "text", text: "Done" }], undefined],
+			["task", [{ type: "text", text: "Done" }], undefined],
+			["web_search", [{ type: "text", text: "Bun is a runtime." }], { response: { provider: "antigravity", answer: "Bun is a runtime.", searchQueries: ["bun"] } }],
 		]);
 	});
 
@@ -430,7 +435,7 @@ describe("MessageWriter", () => {
 		});
 	});
 
-	test("a background-task check becomes OMP's job tile for the command still running", () => {
+	test("a background-task check is a proc read of the command still running", () => {
 		const { w, results } = writer();
 		w.tool({ id: "b", phase: "start", title: "sleep 8", kind: "execute", name: "run_command", status: "in_progress", rawInput: { CommandLine: "sleep 8; echo hi" }, paths: [] });
 		const task: ToolEvent = { id: "t", phase: "start", title: "Run manage_task", kind: "other", name: "manage_task", status: "in_progress", rawInput: { Action: "status", TaskId: "conv/task-2" }, paths: [] };
@@ -440,10 +445,10 @@ describe("MessageWriter", () => {
 		w.finish(undefined);
 		expect(w.output.content.flatMap(b => (b.type === "toolCall" ? [[b.name, b.arguments]] : []))).toEqual([
 			["bash", { command: "sleep 8; echo hi" }],
-			["wait", { ids: ["conv/task-2"] }],
+			["read", { path: "proc://task-2" }],
 		]);
-		expect(results.map(r => r.toolName)).toEqual(["wait", "bash"]);
-		expect(results[0]?.details).toEqual({ jobs: [{ id: "conv/task-2", type: "bash", status: "running", label: "sleep 8; echo hi", durationMs: 0 }] });
+		expect(results.map(r => r.toolName)).toEqual(["read", "bash"]);
+		expect(results[0]?.details).toEqual({ proc: { job: { id: "task-2", type: "bash", status: "running", label: "sleep 8; echo hi", durationMs: 0 } } });
 	});
 
 	test("results settle their cards live through the host's provider-execution bridge", async () => {

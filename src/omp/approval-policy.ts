@@ -77,7 +77,7 @@ function within(folder: string, target: string): boolean {
 function touchedPaths(request: RequestPermissionRequest, cwd: string): string[] {
 	const paths = (request.toolCall.locations ?? []).map(l => resolve(cwd, l.path));
 	for (const content of request.toolCall.content ?? []) if (content.type === "diff") paths.push(resolve(cwd, content.path));
-	return paths.length > 0 ? paths : [cwd];
+	return paths.length > 0 ? paths : [resolve(cwd)];
 }
 
 export function decideApproval(request: RequestPermissionRequest, cwd: string, config: ApprovalSettings | undefined): ApprovalVerdict {

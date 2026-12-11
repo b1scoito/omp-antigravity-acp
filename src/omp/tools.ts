@@ -3,8 +3,8 @@
  *
  * The calls are marked as already executed (OMP's provider-executed marker), so OMP never runs them;
  * their results are handed to OMP as tool-result messages. Commands, reads, edits, writes, plan steps,
- * background-task checks and questions map onto OMP's `bash`, `read`, `edit`, `write`, `todo`, `wait`
- * and `ask` cards; every other Antigravity tool keeps its own name and arguments. Results also settle
+ * background-work management and questions map onto OMP's `bash`, `read`, `edit`, `write`, `todo`,
+ * `task`, `eval`, `web_search` and `ask` cards (management as `proc://` reads and kills); every other Antigravity tool keeps its own name and arguments. Results also settle
  * the card live (see `liveToolSettler`).
  */
 
@@ -145,12 +145,24 @@ function scheduleLabel(input: Record<string, unknown>): string {
 /** Antigravity's agent-management tools, background work and messages as OMP's own cards. */
 const SPECIAL_CALLS: Record<string, (input: Record<string, unknown>, event: ToolEvent) => OmpToolCall | undefined> = {
 	// A background task check: OMP's job card (`wait`).
+	// Background work is read and stopped the way OMP's agents do it: `read proc://<id>`, `proc://`
+	// (the list), and a write to `proc://<id>/kill`.
 	manage_task: input => {
-		const id = stringField(input, ["TaskId", "taskId"]);
-		return { name: "wait", arguments: id ? { ids: [id] } : {} };
+		const action = (stringField(input, ["Action"]) ?? "status").toLowerCase();
+		const id = shortTaskId(stringField(input, ["TaskId"]));
+		if (action === "list" || !id) return { name: "read", arguments: { path: "proc://" } };
+		if (STOP_ACTIONS[action]) return { name: "write", arguments: { path: `proc://${id}/kill`, content: "" } };
+		if (action === "send_input") return { name: "write", arguments: { path: `proc://${id}`, content: stringField(input, ["Input"]) ?? "" } };
+		return { name: "read", arguments: { path: `proc://${id}` } };
 	},
-	manage_subagents: input => ({ name: "wait", arguments: { ids: strings(input.ConversationIds) } }),
-	schedule: input => ({ name: "wait", arguments: { schedule: scheduleLabel(input) } }),
+	manage_subagents: input => {
+		const action = (stringField(input, ["Action"]) ?? "list").toLowerCase();
+		if (action === "list") return { name: "read", arguments: { path: "proc://" } };
+		const ids = strings(input.ConversationIds);
+		return { name: "write", arguments: { path: `proc://${action === "kill_all" || ids.length === 0 ? "*" : ids.join(",")}/kill`, content: "" } };
+	},
+	// A timer or cron job that prompts Antigravity later: a background agent run.
+	schedule: input => ({ name: "task", arguments: { name: "schedule", agent: "timer", task: scheduleLabel(input) } }),
 	// A subagent run: OMP's task card.
 	invoke_subagent: input => {
 		const workspace = stringField(input, ["Workspace"]);
@@ -167,7 +179,8 @@ const SPECIAL_CALLS: Record<string, (input: Record<string, unknown>, event: Tool
 	swarm: input => {
 		const action = stringField(input, ["action"]) ?? "status";
 		const name = stringField(input, ["name"]) ?? "worker";
-		if (action !== "add") return { name: "wait", arguments: { swarm: action, ...(input.name ? { ids: [name] } : {}) } };
+		if (STOP_ACTIONS[action]) return { name: "write", arguments: { path: `proc://${name}/kill`, content: "" } };
+		if (action !== "add") return { name: "read", arguments: { path: action === "status" ? "proc://" : `proc://swarm/${action}` } };
 		const brief = stringField(input, ["brief"]) ?? "";
 		const slices = strings(input.tasks);
 		const copies = typeof input.n === "number" && input.n > 1 ? input.n : 1;
@@ -301,7 +314,8 @@ function stepsResult(event: ToolEvent): ToolResultMessage {
 /** Actions of Antigravity's management tools that stop what they name. */
 const STOP_ACTIONS: Record<string, true> = { kill: true, kill_all: true, terminate: true, stop: true, cancel: true };
 
-interface Job {
+/** A background job as OMP's `proc://` reads report it. */
+interface ProcJob {
 	id: string;
 	type: string;
 	status: "running" | "completed" | "failed" | "cancelled";
@@ -310,51 +324,36 @@ interface Job {
 	resultText?: string;
 }
 
-/** A result for OMP's job card (`wait`): one tile per job, the tool's own text as the result. */
-function jobsResult(event: ToolEvent, jobs: Job[]): ToolResultMessage {
-	const output = event.output?.trim();
-	return {
-		role: "toolResult",
-		toolCallId: event.id,
-		toolName: "wait",
-		content: [{ type: "text", text: output || jobs.map(j => `${j.label}: ${j.status}`).join("\n") }],
-		isError: event.status === "failed",
-		timestamp: Date.now(),
-		details: { jobs },
-	};
+/** `TaskId` as Antigravity reports it (`<conversation>/task-2`) without the conversation. */
+function shortTaskId(id: string | undefined): string | undefined {
+	return id?.split("/").at(-1) || undefined;
 }
 
+/** Management tools whose cards are `proc://` reads and kills. */
+const MANAGEMENT_TOOLS: Record<string, true> = { manage_task: true, manage_subagents: true, swarm: true };
+
 /**
- * Jobs a management call reports on. Antigravity names background tasks by id only, so a task
- * check reports on the newest command still running (it runs long commands in the background).
+ * Results of background-work management, in OMP's `proc://` read shape (`details.proc`) where the
+ * card is a read. Antigravity names a task by id only, so a task's command is the newest command of
+ * this reply still running (it runs long commands in the background).
  */
-function managedJobs(event: ToolEvent, running: readonly string[]): Job[] {
+function managementResult(event: ToolEvent, toolName: string, running: readonly string[]): ToolResultMessage {
 	const input = isRecord(event.rawInput) ? event.rawInput : {};
+	const output = event.output?.trim() ?? "";
 	const failed = event.status === "failed";
-	const output = event.output?.trim();
-	const action = (stringField(input, ["Action", "action"]) ?? "status").toLowerCase();
-	const stopped = STOP_ACTIONS[action] === true;
-	const status = (fallback: Job["status"]): Job["status"] => (failed ? "failed" : stopped ? "cancelled" : fallback);
-	const summary = (label: string): Job[] => [{ id: action, type: "task", status: status("completed"), label, durationMs: 0, ...(output ? { resultText: output } : {}) }];
-	switch (event.name) {
-		case "manage_task": {
-			const id = stringField(input, ["TaskId", "taskId"]);
-			if (action === "list") return running.length ? running.map((command, i) => ({ id: `task-${i + 1}`, type: "bash", status: "running", label: command, durationMs: 0 })) : summary("background tasks");
+	const base = { role: "toolResult" as const, toolCallId: event.id, toolName, isError: failed, timestamp: Date.now() };
+	const action = (stringField(input, ["Action", "action"]) ?? "").toLowerCase();
+	if (toolName === "read" && event.name === "manage_task") {
+		const id = shortTaskId(stringField(input, ["TaskId"]));
+		if (id && action !== "list") {
 			const command = running.at(-1);
-			return [{ id: id ?? event.id, type: "bash", status: status(command ? "running" : "completed"), label: command ?? `${action} ${id?.split("/").at(-1) ?? ""}`.trim(), durationMs: 0, ...(output ? { resultText: output } : {}) }];
+			const job: ProcJob = { id, type: "bash", status: failed ? "failed" : command ? "running" : "completed", label: command ?? id, durationMs: 0, ...(output ? { resultText: output } : {}) };
+			return { ...base, content: [{ type: "text", text: output || `${id}: ${job.status}` }], details: { proc: { job, ...(output ? { log: output } : {}) } } };
 		}
-		case "manage_subagents": {
-			const ids = strings(input.ConversationIds);
-			if (ids.length) return ids.map(id => ({ id, type: "task", status: status("running"), label: id, durationMs: 0 }));
-			return summary(action === "kill_all" ? "all subagents" : "subagents");
-		}
-		case "schedule":
-			return [{ id: "schedule", type: "task", status: status("running"), label: scheduleLabel(input), durationMs: 0, ...(output ? { resultText: output } : {}) }];
-		default: {
-			const name = stringField(input, ["name"]);
-			return name && stopped ? [{ id: name, type: "task", status: status("cancelled"), label: name, durationMs: 0 }] : summary(`swarm ${action}`);
-		}
+		const jobs: ProcJob[] = running.map((command, i) => ({ id: `task-${i + 1}`, type: "bash", status: "running", label: command, durationMs: 0 }));
+		return { ...base, content: [{ type: "text", text: output || (jobs.length ? jobs.map(j => `${j.id} ${j.label}`).join("\n") : "No background tasks.") }], ...(output ? {} : { details: { proc: { jobs } } }) };
 	}
+	return { ...base, content: [{ type: "text", text: output || (failed ? "Failed" : toolName === "write" ? "Done" : "No output") }] };
 }
 
 function searchResult(event: ToolEvent): ToolResultMessage {
@@ -397,7 +396,7 @@ export function commandOutputText(raw: string): string {
 
 /** `running`: commands of this reply still running (for background-task checks). */
 export function toOmpToolResult(event: ToolEvent, toolName: string, running: readonly string[] = []): ToolResultMessage {
-	if (toolName === "wait") return jobsResult(event, managedJobs(event, running));
+	if (event.name && MANAGEMENT_TOOLS[event.name] && toolName !== "task") return managementResult(event, toolName, running);
 	if (toolName === "web_search") return searchResult(event);
 	if (toolName === "task" || toolName === "eval" || event.name === "send_message" || event.name === "define_subagent") return textResult(event, toolName);
 	if (toolName === "edit" || toolName === "write") return fileResult(event, toolName);

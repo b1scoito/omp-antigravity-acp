@@ -49,7 +49,8 @@ describe("initialization and discovery", () => {
 		expect(roster?.unmappedLegacy).toEqual([]);
 		// The discovery session was closed; the cache file is private.
 		const { statSync } = await import("node:fs");
-		expect(statSync(h.roster.path).mode & 0o777).toBe(0o600);
+		// Windows has no POSIX modes (files are private through the user profile ACL).
+		if (process.platform !== "win32") expect(statSync(h.roster.path).mode & 0o777).toBe(0o600);
 	});
 
 	test("opaque ids are never rewritten and new models appear without code changes", async () => {
@@ -205,6 +206,28 @@ describe("turns", () => {
 		expect(result.error?.kind).toBe("inactivity-timeout");
 		expect(sink.statuses.some(s => s?.includes("runtime alive"))).toBe(true);
 		expect(pidAlive(session.runtime.pid)).toBe(true);
+	}, 10_000);
+
+	test("silence while a background command runs is waiting, not inactivity", async () => {
+		const h = start({
+			prompts: {
+				build: [
+					chunk("Building."),
+					{ update: { sessionUpdate: "tool_call", toolCallId: "b1", title: "cargo build", kind: "execute", status: "in_progress" } },
+					{ sleep: 2_000 },
+					{ update: { sessionUpdate: "tool_call_update", toolCallId: "b1", status: "completed" } },
+					chunk("Built."),
+					endTurn,
+				],
+			},
+		});
+		const cwd = tempDir().path;
+		const config = testConfig({}, { inactivityMs: 1_000, quietNoticeMs: 300 });
+		const { session } = await h.manager.prepare("omp-1", cwd, undefined, config);
+		const sink = new RecordingSink();
+		const result = await h.manager.runTurn(session, text("build"), "k1", sink, denyAll, undefined, config);
+		expect(result.outcome).toBe("completed");
+		expect(sink.statuses.some(s => s?.startsWith("Waiting on cargo build"))).toBe(true);
 	}, 10_000);
 
 	test("first-event timeout is distinct from inactivity", async () => {

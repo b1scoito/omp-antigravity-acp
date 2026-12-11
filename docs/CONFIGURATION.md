@@ -16,7 +16,7 @@ A project file comes from whatever repository is checked out, so it cannot set `
 
 | key | default | meaning |
 | --- | --- | --- |
-| `agyPath` | first `agy` on `PATH` | Absolute path of the CLI to run. Nothing is downloaded or substituted. |
+| `agyPath` | first `agy` on `PATH`, else the installer's location | Absolute path of the CLI to run. Without it: `agy` on `PATH`, then `~/.local/bin/agy` (macOS, Linux) or `%LOCALAPPDATA%\agy\bin\agy.exe` (Windows). Nothing is downloaded or substituted. |
 | `agyArgs` | `[]` | Extra `agy acp` arguments, e.g. `["--add-dir", "/data"]`. Flags that change credentials, data directories, endpoints, login, worker mode or permission skipping are rejected. |
 | `dangerouslySkipPermissions` | `false` | Pass `--dangerously-skip-permissions`. Google: only in sandboxed or disposable environments. |
 | `sandbox` | `false` | Pass `--sandbox` (Antigravity's terminal restrictions). |
@@ -28,7 +28,7 @@ A project file comes from whatever repository is checked out, so it cannot set `
 | `timeouts.startupMs` | 60 000 | Spawn + `initialize`. |
 | `timeouts.requestMs` | 30 000 | Each non-prompt request. |
 | `timeouts.firstEventMs` | 0 (off) | First output after a prompt. |
-| `timeouts.inactivityMs` | 900 000 | Silence (process alive) before the turn is cancelled; paused during approval dialogs. Longer than agy's own ~7-minute retry window. 0 = off. |
+| `timeouts.inactivityMs` | 900 000 | Silence (process alive) before the turn is cancelled; paused during approval dialogs and while Antigravity waits on its own running commands, subagents, workflows or timers. Longer than agy's own ~7-minute retry window. 0 = off. |
 | `timeouts.turnMs` | 0 (off) | Whole turn. |
 | `timeouts.cancelGraceMs` | 10 000 | Wait for `stopReason: "cancelled"` after `session/cancel`. |
 | `timeouts.quietNoticeMs` | 30 000 | Silence after which OMP's working indicator says the runtime is quiet but alive. |
@@ -41,7 +41,7 @@ A project file comes from whatever repository is checked out, so it cannot set `
 
 ## State files
 
-All under `~/.omp/agent/antigravity-acp/` (directory 0700, files 0600):
+All under `~/.omp/agent/antigravity-acp/` (directory 0700, files 0600 on macOS and Linux; on Windows they are private through the user profile):
 
 | file | content |
 | --- | --- |

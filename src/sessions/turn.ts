@@ -224,6 +224,19 @@ export class ActiveTurn {
 		this.#finish({ ...base, outcome: "completed" });
 	}
 
+	/**
+	 * What Antigravity is waiting on while it sends nothing: its tool calls still running (background
+	 * commands, CI watchers, builds), or background work it launched in this turn (subagents,
+	 * workflows, timers). Undefined when it is waiting on nothing visible.
+	 */
+	#waitingOn(): string | undefined {
+		const running = [...this.#tools.values()].filter(tool => tool.started && !tool.ended);
+		if (running.length === 1 && running[0]) return `Waiting on ${running[0].title}`;
+		if (running.length > 1) return `Waiting on ${running.length} jobs`;
+		const launched = [...this.#tools.values()].some(tool => tool.ended && tool.name !== undefined && BACKGROUND_LAUNCHERS[tool.name] === true);
+		return launched ? "Waiting on background work" : undefined;
+	}
+
 	#finish(result: Omit<TurnResult, "sawTools">): void {
 		const done = this.#done;
 		if (!done || this.#phase === "finished") return;
@@ -297,12 +310,6 @@ export class ActiveTurn {
 			case "tool_call":
 			case "tool_call_update":
 				this.#onTool(update);
-				return;
-			case "plan":
-				if (update.entries.length > 0) {
-					const lines = update.entries.map(e => `${e.status === "completed" ? "☑" : e.status === "in_progress" ? "◐" : "☐"} ${e.content}`);
-					this.#sink.thinking(`\n\nPlan:\n${lines.join("\n")}\n\n`, undefined);
-				}
 				return;
 			default:
 				return;
@@ -406,7 +413,8 @@ export class ActiveTurn {
 			}
 		} else {
 			const quiet = now - this.#lastEventAt;
-			if (t.inactivityMs > 0 && quiet > t.inactivityMs) {
+			// Silence while Antigravity waits on its own running work is not inactivity.
+			if (t.inactivityMs > 0 && quiet > t.inactivityMs && !this.#waitingOn()) {
 				void this.cancel(
 					new AgyError(
 						"inactivity-timeout",
@@ -419,13 +427,19 @@ export class ActiveTurn {
 		const since = this.#sawEvent ? now - this.#lastEventAt : elapsed;
 		if (t.quietNoticeMs > 0 && since > t.quietNoticeMs) {
 			this.#quietNoticeShown = true;
+			const waiting = this.#waitingOn();
 			const alive = this.#runtime.state !== "closed";
 			this.#sink.status(
-				`Antigravity quiet for ${fmtSeconds(since)} — runtime ${alive ? `alive (pid ${this.#runtime.pid})` : "not running"}; it may be retrying upstream`,
+				waiting
+					? `${waiting} · ${fmtSeconds(since)}`
+					: `Antigravity quiet for ${fmtSeconds(since)} — runtime ${alive ? `alive (pid ${this.#runtime.pid})` : "not running"}; it may be retrying upstream`,
 			);
 		}
 	}
 }
+
+/** Tools whose call ends at once while the work they start runs on in the background. */
+const BACKGROUND_LAUNCHERS: Record<string, true> = { invoke_subagent: true, schedule: true, swarm: true, run_workflow: true };
 
 function fmtSeconds(ms: number): string {
 	const seconds = Math.round(ms / 1000);
