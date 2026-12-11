@@ -12,7 +12,7 @@ import type { PromptUsage } from "../acp/types.ts";
 import type { ToolRendering } from "../config/schema.ts";
 import type { AgyPayload } from "../sessions/manager.ts";
 import type { ToolEvent, TurnSink } from "../sessions/turn.ts";
-import { type AskQuestion, askQuestionsOf, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
+import { type AskQuestion, askQuestionsOf, type RunningCommand, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
 
 /** The part of AssistantMessageEventStream this writer uses (keeps tests free of the host bundle). */
 export interface EventSink {
@@ -48,8 +48,8 @@ export class MessageWriter implements TurnSink {
 	readonly #pendingTools = new Map<string, string>();
 	/** Every call shown in this message; each is shown and answered once. */
 	readonly #shownTools = new Set<string>();
-	/** Commands of shown `bash` calls still running, by call id. */
-	readonly #commands = new Map<string, string>();
+	/** Shown `bash` calls still running, by call id. */
+	readonly #commands = new Map<string, RunningCommand>();
 	/** Open Antigravity questions (`ask` calls) by call id. */
 	readonly #asks = new Map<string, AskQuestion[]>();
 	/**
@@ -131,7 +131,7 @@ export class MessageWriter implements TurnSink {
 			this.output.content.push(call);
 			const contentIndex = this.output.content.length - 1;
 			this.#pendingTools.set(event.id, mapped.name);
-			if (mapped.name === "bash" && typeof mapped.arguments.command === "string") this.#commands.set(event.id, mapped.arguments.command);
+			if (mapped.name === "bash" && typeof mapped.arguments.command === "string") this.#commands.set(event.id, { command: mapped.arguments.command, startedAt: Date.now() });
 			const questions = askQuestionsOf(event);
 			if (questions) this.#asks.set(event.id, questions);
 			this.#stream.push({ type: "toolcall_start", contentIndex, partial: this.output });

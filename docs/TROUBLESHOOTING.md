@@ -72,6 +72,23 @@ Restart OMP; the path appears in `/antigravity doctor`. Add `"content"`/`"tools"
 when needed — those categories record prompts, replies, tool arguments and outputs. Secret-shaped
 strings are redacted in every category. Delete the log when done.
 
+## "The Antigravity CLI (`agy`) was not found"
+
+The extension does not install Antigravity. Install the CLI first, then sign in:
+
+- macOS and Linux: `curl -fsSL https://antigravity.google/cli/install.sh | bash`
+- Windows (PowerShell): `irm https://antigravity.google/cli/install.ps1 | iex`
+
+Then run `agy login` (or `/login` → "Antigravity (agy CLI)" in OMP). The extension looks for `agy` on
+OMP's `PATH`, then at the installer's location (`~/.local/bin/agy`, or
+`%LOCALAPPDATA%\agy\bin\agy.exe` on Windows). Anywhere else, set `agyPath` in the global config.
+
+## "Waiting on …" for a long time
+
+Antigravity runs long commands, subagents and workflows in the background and keeps the turn open
+until they report back. OMP's working indicator shows what it is waiting on; the turn is not
+cancelled for silence meanwhile. Press Esc to stop waiting.
+
 ## Startup problems
 
 The extension does no work at load time besides reading its cached roster; it starts no process

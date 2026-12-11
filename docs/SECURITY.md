@@ -48,7 +48,7 @@ as escaped inline code. Permission dialogs show only the tool's primitive input 
 
 ## Data at rest
 
-`~/.omp/agent/antigravity-acp/` is created 0700 and its files 0600: the model roster, a session map
+`~/.omp/agent/antigravity-acp/` is created 0700 and its files 0600 (on Windows, where POSIX modes do not apply, the user profile's permissions protect them): the model roster, a session map
 holding Antigravity session ids, project paths and prompt digests (no prompt text), and the optional
 protocol log. Antigravity stores its own conversations in its own directory, as it does for `agy`.
 

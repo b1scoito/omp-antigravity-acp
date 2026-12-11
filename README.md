@@ -13,8 +13,25 @@ This project is not affiliated with Google or with the OMP project.
 ## Requirements
 
 - Oh My Pi 19.5 or later.
-- Antigravity CLI, signed in. `agy models` should list your models.
-- macOS or Linux.
+- Windows, macOS or Linux.
+- The Antigravity CLI (`agy`), installed and signed in beforehand. The extension does not install
+  it. `agy models` should list your models.
+
+Install the CLI with Google's installer, then sign in:
+
+```sh
+# macOS and Linux
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+# Windows (PowerShell)
+irm https://antigravity.google/cli/install.ps1 | iex
+
+agy login
+```
+
+The extension finds `agy` on `PATH`, or at the installer's location (`~/.local/bin/agy`, or
+`%LOCALAPPDATA%\agy\bin\agy.exe` on Windows). Set `agyPath` in the configuration for any other
+location.
 
 ## Install
 
@@ -63,8 +80,8 @@ Antigravity's tool calls are shown with OMP's own tool cards:
 | `write_file` | write |
 | `update_steps` | todo checklist (does not replace your OMP todo list) |
 | `ask_question` | OMP's ask dialog; the answer continues the reply |
-| `manage_task`, `manage_subagents`, `schedule`, `swarm` | wait, with job tiles (`swarm add` shows as task) |
-| `invoke_subagent` | task |
+| `manage_task`, `manage_subagents`, `swarm` | read of `proc://` (status, list) or write to `proc://<id>/kill`, as OMP's agents manage background jobs (`swarm add` shows as task) |
+| `invoke_subagent`, `schedule` | task |
 | `run_workflow` | eval (Python) |
 | `search_web` | web search |
 | `send_message` | write to `agent://<id>` |
@@ -118,7 +135,8 @@ in `.omp/antigravity-acp.json`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.m
   be rewound.
 - Which models are available is decided by Google per account.
 
-Tested with OMP 19.5.1 and Antigravity CLI 1.5.29 on macOS arm64.
+Tested with OMP 19.5.1 and Antigravity CLI 1.5.29 on macOS arm64. The offline test suite runs on
+Windows, macOS and Linux in CI.
 
 ## Documentation
 
