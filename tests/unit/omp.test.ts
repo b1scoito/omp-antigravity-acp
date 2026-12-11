@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import type { AssistantMessage, AssistantMessageEvent, Context, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -256,6 +256,30 @@ describe("MessageWriter", () => {
 		expect(message.usage).toMatchObject({ input: 10, output: 5, cacheRead: 3, reasoningTokens: 2, contextTokens: 18, totalTokens: 18 });
 		expect(message.stopReason).toBe("stop");
 		expect((message.providerPayload as unknown as AgyPayload).digest).toBe("d");
+	});
+
+	test("text Antigravity pauses after ends its block before another block follows", () => {
+		jest.useFakeTimers();
+		try {
+			const { w, events } = writer();
+			w.text("Waiting for it", "m1");
+			jest.advanceTimersByTime(1_000);
+			w.text(" to finish.", "m1");
+			jest.advanceTimersByTime(2_000);
+			expect(events.map(e => e.type)).toEqual(["start", "text_start", "text_delta", "text_delta"]);
+			jest.advanceTimersByTime(1_000);
+			expect(events.slice(4).map(e => e.type)).toEqual(["text_end", "thinking_start", "thinking_delta", "thinking_end"]);
+			expect(events[4]).toMatchObject({ content: "Waiting for it to finish." });
+			w.text("\n\nDone", "m2");
+			w.finish(undefined);
+			expect(w.output.content).toEqual([
+				{ type: "text", text: "Waiting for it to finish." },
+				{ type: "thinking", thinking: "" },
+				{ type: "text", text: "Done" },
+			]);
+		} finally {
+			jest.useRealTimers();
+		}
 	});
 
 	test("Antigravity tool calls become executed OMP tool calls with their results", () => {

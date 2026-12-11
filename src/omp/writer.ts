@@ -39,6 +39,9 @@ export function emptyUsage(): Usage {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
+/** Silence after Antigravity's text before its block ends (see `#endPausedText`). */
+const TEXT_SETTLE_MS = 3_000;
+
 export class MessageWriter implements TurnSink {
 	readonly output: AssistantMessage;
 	readonly #stream: EventSink;
@@ -57,6 +60,7 @@ export class MessageWriter implements TurnSink {
 	 * cannot ask over ACP. Dropped when OMP asks the question natively, shown otherwise.
 	 */
 	#heldText: string[] = [];
+	#textTimer: Timer | undefined;
 	#finished = false;
 
 	constructor(model: Pick<Model<Api>, "id" | "provider" | "api">, stream: EventSink, options: WriterOptions) {
@@ -175,19 +179,42 @@ export class MessageWriter implements TurnSink {
 
 	#delta(index: number, kind: "text" | "thinking", delta: string): void {
 		const block = this.output.content[index];
-		if (kind === "text" && block?.type === "text") block.text += delta;
-		else if (kind === "thinking" && block?.type === "thinking") block.thinking += delta;
+		if (kind === "text" && block?.type === "text") {
+			block.text += delta;
+			clearTimeout(this.#textTimer);
+			this.#textTimer = setTimeout(() => this.#endPausedText(), TEXT_SETTLE_MS);
+			this.#textTimer.unref?.();
+		} else if (kind === "thinking" && block?.type === "thinking") block.thinking += delta;
 		else return;
 		this.#stream.push({ type: kind === "text" ? "text_delta" : "thinking_delta", contentIndex: index, delta, partial: this.output });
 	}
 
+	/**
+	 * With secrets configured, OMP shows a streaming text block only up to the prefix no later text
+	 * can turn into a secret (its last word waits) until the block ends, and it sees a text block
+	 * end only when another block's delta follows. Antigravity goes quiet after a message while its
+	 * background work runs, so a paused text block ends with an empty thinking block (never shown);
+	 * later text starts a new block.
+	 */
+	#endPausedText(): void {
+		if (this.#finished || this.#open?.kind !== "text") return;
+		this.#close();
+		this.output.content.push({ type: "thinking", thinking: "" });
+		const index = this.output.content.length - 1;
+		this.#stream.push({ type: "thinking_start", contentIndex: index, partial: this.output });
+		this.#stream.push({ type: "thinking_delta", contentIndex: index, delta: "", partial: this.output });
+		this.#stream.push({ type: "thinking_end", contentIndex: index, content: "", partial: this.output });
+	}
+
 	#close(): void {
+		clearTimeout(this.#textTimer);
 		const open = this.#open;
 		if (!open) return;
 		this.#open = undefined;
 		const block = this.output.content[open.index];
-		if (block?.type === "text") this.#stream.push({ type: "text_end", contentIndex: open.index, content: block.text, partial: this.output });
-		else if (block?.type === "thinking") this.#stream.push({ type: "thinking_end", contentIndex: open.index, content: block.thinking, partial: this.output });
+		if (block?.type === "text") {
+			this.#stream.push({ type: "text_end", contentIndex: open.index, content: block.text, partial: this.output });
+		} else if (block?.type === "thinking") this.#stream.push({ type: "thinking_end", contentIndex: open.index, content: block.thinking, partial: this.output });
 	}
 
 	/** Every shown call gets exactly one result, or OMP drops the pair when it rebuilds the session. */
