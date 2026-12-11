@@ -194,6 +194,15 @@ prompt whose turn ran tools is never re-sent automatically. No prompt "cloaking"
 * `ctx.startAsyncJob` jobs hold OMP's run open like native background jobs (job list, `proc://`, the
   waiting view); a job that completes is delivered as a `<system-notice>Background job … has
   completed` message that starts the next provider call. Cancelled extension jobs are not delivered.
+* OMP's plan mode adds a hidden `<critical>Plan mode active…` context message and, after a reply
+  without a decision tool call, a capped `Plan mode turn ended without a required tool call`
+  reminder; both target OMP's own tools and are not forwarded (Antigravity's plan mode applies).
+* `ProviderConfig.usage` feeds `/usage` and the status-line quota; `agy usage --json` reports
+  `command.data.groups[].buckets[]` with `window` (`5h`, `weekly`), `remaining_fraction`, `reset_time`.
+* OMP's agy import (`/resume @agy`, `omp --from-agy`) records a `foreign_session_import` custom entry
+  `{source: "agy", sourceId, sourceCwd}` on the branch.
+* `pi.setSessionName` marks the name as user-chosen, which stops OMP's auto-title (that fails for
+  agy models anyway: it runs as a side request).
 * `/retry` and OMP's length/overflow recovery remove the last reply and send the same user message
   again; this extension refuses such a re-send (`replay-refused`) because the first one may already
   have run tools, and reports `max_tokens` as a normal stop with a notice so the length recovery is

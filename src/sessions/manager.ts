@@ -32,7 +32,7 @@ import { type ConfigState, readConfigState } from "../models/roster.ts";
 import { applySelection, type SelectionTarget } from "../models/selection.ts";
 import type { RosterStore } from "../models/store.ts";
 import { resolveAgyBinary } from "../runtime/binary.ts";
-import { AgyRuntime } from "../runtime/process.ts";
+import { AgyRuntime, type SessionSetup } from "../runtime/process.ts";
 import { isRecord } from "../util/guards.ts";
 import { readState, writeState } from "../util/store.ts";
 import { ActiveTurn, type PermissionAsker, type TurnResult, type TurnSink } from "./turn.ts";
@@ -113,6 +113,7 @@ export class LiveSession {
 	historyComplete: boolean;
 	readonly #detach: () => void;
 	readonly #onContextWindow: (modelId: string, size: number) => void;
+	readonly #onInfo: (session: LiveSession) => void;
 
 	constructor(init: {
 		ompSessionId: string;
@@ -126,6 +127,7 @@ export class LiveSession {
 		history: boolean;
 		onConfig: (options: readonly SessionConfigOption[]) => void;
 		onContextWindow: (modelId: string, size: number) => void;
+		onInfo: (session: LiveSession) => void;
 	}) {
 		this.ompSessionId = init.ompSessionId;
 		this.agySessionId = init.agySessionId;
@@ -137,6 +139,7 @@ export class LiveSession {
 		this.turns = init.turns;
 		this.historyComplete = init.history;
 		this.#onContextWindow = init.onContextWindow;
+		this.#onInfo = init.onInfo;
 		this.#detach = init.runtime.attach(init.agySessionId, {
 			onUpdate: update => this.#onUpdate(update, init.onConfig),
 			onPermission: (request, signal) => this.#onPermission(request, signal),
@@ -144,6 +147,7 @@ export class LiveSession {
 	}
 
 	#onUpdate(update: SessionUpdate, onConfig: (options: readonly SessionConfigOption[]) => void): void {
+		const before = { mode: this.state.mode, title: this.title };
 		switch (update.sessionUpdate) {
 			case "config_option_update":
 				this.state = readConfigState(update.configOptions);
@@ -163,6 +167,7 @@ export class LiveSession {
 				this.commands = update.availableCommands;
 				break;
 		}
+		if (before.mode !== this.state.mode || before.title !== this.title) this.#onInfo(this);
 		this.turn?.handleUpdate(update);
 	}
 
@@ -202,6 +207,8 @@ export interface ManagerDeps {
 	stateDir: string;
 	roster: RosterStore;
 	recordError(error: AgyErrorRecord): void;
+	/** The conversation's title or mode changed (Antigravity's own updates, or a selection here). */
+	onSessionInfo?(session: LiveSession): void;
 	/** MCP servers for Antigravity sessions in `cwd` (OMP's own MCP configuration); none when absent. */
 	mcpServers?(cwd: string, config: AgyConfig, runtime: AgyRuntime): Promise<McpServer[]>;
 	/** Test seam: run this argv instead of the resolved `agy acp`. */
@@ -414,15 +421,15 @@ export class SessionManager {
 	 * The live session for an OMP session, created or restored as needed. `payload` is the newest
 	 * Antigravity payload on the OMP branch being continued (undefined when none).
 	 */
-	prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig): Promise<PrepareResult> {
+	prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig, workspace: readonly string[] = []): Promise<PrepareResult> {
 		const inflight = this.#preparing.get(ompSessionId);
 		if (inflight) return inflight;
-		const run = this.#prepare(ompSessionId, cwd, payload, config).finally(() => this.#preparing.delete(ompSessionId));
+		const run = this.#prepare(ompSessionId, cwd, payload, config, workspace).finally(() => this.#preparing.delete(ompSessionId));
 		this.#preparing.set(ompSessionId, run);
 		return run;
 	}
 
-	async #prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig): Promise<PrepareResult> {
+	async #prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig, workspace: readonly string[]): Promise<PrepareResult> {
 		const reasons: string[] = [];
 		const current = this.#sessions.get(ompSessionId);
 		/** The branch ends past (or beside) where the conversation is now: continue from its own turn. */
@@ -442,7 +449,7 @@ export class SessionManager {
 		}
 		const runtime = await this.acquire(cwd, config);
 		const caps = runtime.initialize.agentCapabilities;
-		const mcpServers = await this.#mcpServers(cwd, config, runtime);
+		const setup: SessionSetup = { mcpServers: await this.#mcpServers(cwd, config, runtime), additionalDirectories: workspace };
 
 		if (payload && config.restoreSessions) {
 			const head = this.#heads[payload.sessionId];
@@ -453,7 +460,7 @@ export class SessionManager {
 				if (!diverged) reasons.push("This branch diverged from the Antigravity conversation, or another OMP session uses it.");
 				if (payload.messageId && caps?.sessionCapabilities?.fork) {
 					try {
-						const forked = await this.#open(ompSessionId, cwd, runtime, "fork", payload, mcpServers);
+						const forked = await this.#open(ompSessionId, cwd, runtime, "fork", payload, setup);
 						await this.#configureOrDrop(forked, this.#modeOverrides.get(ompSessionId) ?? config.mode);
 						this.#deps.diagnostics.event("session_forked", { ompSessionId, from: payload.sessionId, to: forked.agySessionId, reasons });
 						return { session: forked, reasons };
@@ -470,7 +477,7 @@ export class SessionManager {
 				} else {
 					let restored: LiveSession | undefined;
 					try {
-						restored = await this.#open(ompSessionId, cwd, runtime, resume, payload, mcpServers);
+						restored = await this.#open(ompSessionId, cwd, runtime, resume, payload, setup);
 					} catch (error) {
 						reasons.push(`Could not restore Antigravity conversation ${payload.sessionId.slice(0, 8)} (${asAgyError(error).message}); starting a new session.`);
 					}
@@ -483,7 +490,7 @@ export class SessionManager {
 		} else if (payload && !config.restoreSessions) {
 			reasons.push("Session restoration is disabled (restoreSessions: false); starting a new Antigravity session.");
 		}
-		const session = await this.#open(ompSessionId, cwd, runtime, "new", undefined, mcpServers);
+		const session = await this.#open(ompSessionId, cwd, runtime, "new", undefined, setup);
 		await this.#configureOrDrop(session, this.#modeOverrides.get(ompSessionId) ?? config.mode);
 		if (reasons.length) this.#deps.diagnostics.event("session_replaced", { ompSessionId, reasons });
 		return { session, reasons };
@@ -497,6 +504,7 @@ export class SessionManager {
 			this.#drop(session);
 			throw error;
 		}
+		this.#deps.onSessionInfo?.(session);
 	}
 
 	/** Bind an existing Antigravity conversation of this project to an OMP session (`/antigravity attach`). */
@@ -528,7 +536,7 @@ export class SessionManager {
 				digest: GENESIS_DIGEST,
 				turns: 0,
 			},
-			await this.#mcpServers(cwd, config, runtime),
+			{ mcpServers: await this.#mcpServers(cwd, config, runtime) },
 		);
 		session.attached = true;
 		await this.#configureOrDrop(session, this.#modeOverrides.get(ompSessionId) ?? config.mode);
@@ -539,7 +547,9 @@ export class SessionManager {
 	async setModeOverride(ompSessionId: string, mode: string): Promise<void> {
 		this.#modeOverrides.set(ompSessionId, mode);
 		const session = this.#sessions.get(ompSessionId);
-		if (session) await this.#applyMode(session, mode);
+		if (!session) return;
+		await this.#applyMode(session, mode);
+		this.#deps.onSessionInfo?.(session);
 	}
 
 	async #open(
@@ -548,24 +558,24 @@ export class SessionManager {
 		runtime: AgyRuntime,
 		origin: SessionOrigin,
 		payload: AgyPayload | undefined,
-		mcpServers: readonly McpServer[],
+		sessionSetup: SessionSetup,
 	): Promise<LiveSession> {
 		let setup: SessionSetupResponse;
 		let agySessionId: string;
 		if (origin === "new") {
-			const created = await runtime.newSession(cwd, mcpServers);
+			const created = await runtime.newSession(cwd, sessionSetup);
 			setup = created;
 			agySessionId = created.sessionId;
 		} else if (origin === "fork") {
 			if (!payload?.messageId) throw new Error("fork without a message id");
-			const forked = await runtime.forkSession(payload.sessionId, cwd, mcpServers, payload.messageId);
+			const forked = await runtime.forkSession(payload.sessionId, cwd, payload.messageId, sessionSetup);
 			setup = forked;
 			agySessionId = forked.sessionId;
 		} else {
 			if (!payload) throw new Error("restore without payload");
 			agySessionId = payload.sessionId;
 			// session/load replays history as notifications; nothing is attached yet, so it is dropped.
-			setup = origin === "resume" ? await runtime.resumeSession(agySessionId, cwd, mcpServers) : await runtime.loadSession(agySessionId, cwd, mcpServers);
+			setup = origin === "resume" ? await runtime.resumeSession(agySessionId, cwd, sessionSetup) : await runtime.loadSession(agySessionId, cwd, sessionSetup);
 		}
 		if (setup.configOptions) this.#deps.roster.merge(setup.configOptions);
 		const session = new LiveSession({
@@ -580,6 +590,7 @@ export class SessionManager {
 			history: payload?.history === true,
 			onConfig: options => this.#deps.roster.merge(options),
 			onContextWindow: (modelId, size) => this.#deps.roster.noteContextWindow(modelId, size),
+			onInfo: live => this.#deps.onSessionInfo?.(live),
 		});
 		this.#sessions.set(ompSessionId, session);
 		return session;

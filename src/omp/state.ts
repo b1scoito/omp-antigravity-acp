@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { AgyErrorRecord } from "../acp/errors.ts";
 import type { LoadedConfig } from "../config/schema.ts";
 import type { DiagnosticSink } from "../diagnostics/logger.ts";
@@ -19,6 +19,12 @@ export interface ExtensionState {
 	lastError: AgyErrorRecord | undefined;
 	/** Latest UI context per OMP session id. */
 	readonly contexts: Map<string, ExtensionContext>;
+	/** The extension API bound to each OMP session (session naming). */
+	readonly apis: Map<string, ExtensionAPI>;
+	/** Session names this extension set from Antigravity's titles (a name the user chose is kept). */
+	readonly titles: Map<string, string>;
+	/** Antigravity's mode before OMP's plan mode switched it to plan, restored when plan mode ends. */
+	readonly modeBeforePlan: Map<string, string>;
 	cliModels: { at: string; models: CliModel[]; error?: string } | undefined;
 	/** Background discovery started at OMP startup (once per process). */
 	startupDiscovery: Promise<void> | undefined;

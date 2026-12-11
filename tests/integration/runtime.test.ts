@@ -314,7 +314,7 @@ describe("sessions", () => {
 		open.push(h);
 		const cwd = tempDir().path;
 		const config = testConfig();
-		const first = await h.manager.prepare("omp-1", cwd, undefined, config);
+		const first = await h.manager.prepare("omp-1", cwd, undefined, config, ["/extra/root"]);
 		const turn1 = await h.manager.runTurn(first.session, text("one"), "k1", new RecordingSink(), denyAll, undefined, config);
 		await h.manager.runTurn(first.session, text("two"), "k2", new RecordingSink(), denyAll, undefined, config);
 		// Rewinding to turn 1 in OMP: Antigravity branches after that turn, with the same MCP servers.
@@ -325,7 +325,8 @@ describe("sessions", () => {
 		const inbound = readFileSync(record, "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
 		const fork = inbound.find(m => m.method === "session/fork");
 		expect(fork?.params).toMatchObject({ sessionId: first.session.agySessionId, cwd, mcpServers: servers, _meta: { jetbrains: { air: { fork: { messageId: "step-1" } } } } });
-		expect(inbound.find(m => m.method === "session/new")?.params).toMatchObject({ cwd, mcpServers: servers });
+		// OMP's extra workspace roots (/add-dir) go along with the session.
+		expect(inbound.find(m => m.method === "session/new")?.params).toMatchObject({ cwd, mcpServers: servers, additionalDirectories: ["/extra/root"] });
 
 		// A payload recorded before fork points existed: a new conversation, said so.
 		const { messageId: _, ...legacy } = turn1.payload;

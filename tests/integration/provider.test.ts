@@ -37,7 +37,7 @@ interface Reply {
 
 type Setup = { h: Harness; cwd: string; jobs: Job[]; record: string; ctx: ExtensionContext; config: AgyConfig; sink: { push(event: AssistantMessageEvent): void } };
 
-async function setup(prompts: Record<string, unknown[]>, timeouts: Partial<AgyConfig["timeouts"]> = {}): Promise<Setup> {
+async function setup(prompts: Record<string, unknown[]>, timeouts: Partial<AgyConfig["timeouts"]> = {}, branch: unknown[] = []): Promise<Setup> {
 	const record = join(tempDir().path, "inbound.jsonl");
 	const h = harness({ recordPath: record, prompts });
 	open.push(h);
@@ -48,6 +48,7 @@ async function setup(prompts: Record<string, unknown[]>, timeouts: Partial<AgyCo
 	const ctx = {
 		cwd,
 		ui: { setWorkingMessage() {}, notify() {} },
+		sessionManager: { getBranch: () => branch.map(entry => (typeof entry === "function" ? entry(cwd) : entry)), getAdditionalDirectories: () => [] },
 		startAsyncJob(label: string, run: (job: { jobId: string; signal: AbortSignal; isShutdown(): boolean; reportProgress(): Promise<void> }) => Promise<string>) {
 			const id = `job-${jobs.length + 1}`;
 			const abort = new AbortController();
@@ -201,5 +202,20 @@ describe("replies across one Antigravity turn", () => {
 		const two = await runReply(deps, [first, one.message, queued]);
 		expect(textOf(two.message)).toBe("Switched to tabs.");
 		expect(prompts(deps.record)).toBe(2);
+	});
+
+	test("a session imported from Antigravity continues that conversation instead of handing its transcript over", async () => {
+		const deps = await setup({}, {}, [(cwd: string) => ({ type: "custom", customType: "foreign_session_import", data: { source: "agy", sourceId: "mock-imported", sourceCwd: cwd } })]);
+		const earlier = user("what did we do before?", 1);
+		const reply: AssistantMessage = { role: "assistant", content: [{ type: "text", text: "We refactored." }], api: "antigravity-acp", provider: "antigravity-cli", model: "x", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 2 };
+		const next = user("continue", 3);
+		const out = await runReply(deps, [earlier, reply, next]);
+		expect(textOf(out.message)).toBe("OK.");
+		const inbound = readFileSync(deps.record, "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: { sessionId?: string; prompt?: Array<{ type?: string; text?: string }> } });
+		expect(inbound.find(m => m.method === "session/resume")?.params?.sessionId).toBe("mock-imported");
+		// Only the new message, into the imported conversation: Antigravity already has the rest.
+		const prompt = inbound.find(m => m.method === "session/prompt")?.params;
+		expect(prompt?.sessionId).toBe("mock-imported");
+		expect(prompt?.prompt).toEqual([{ type: "text", text: "continue" }]);
 	});
 });

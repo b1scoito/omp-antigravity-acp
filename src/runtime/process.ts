@@ -41,6 +41,13 @@ import {
 	parseSessionSetup,
 } from "./parse.ts";
 
+
+/** What a session is opened with besides its working directory. */
+export interface SessionSetup {
+	mcpServers?: readonly McpServer[];
+	/** Workspace roots besides `cwd` (OMP's `/add-dir`, `--add-dir`). */
+	additionalDirectories?: readonly string[];
+}
 export const CLIENT_NAME = "omp-antigravity-acp";
 
 export interface SessionListener {
@@ -424,30 +431,43 @@ export class AgyRuntime {
 			});
 	}
 
-	async newSession(cwd: string, mcpServers: readonly McpServer[] = []): Promise<SessionSetupResponse & { sessionId: string }> {
-		const setup = parseSessionSetup(await this.#request("session/new", { cwd, mcpServers }));
-		if (!setup.sessionId) throw new AgyError("protocol", "session/new returned no sessionId");
-		return { ...setup, sessionId: setup.sessionId };
+	async newSession(cwd: string, setup: SessionSetup = {}): Promise<SessionSetupResponse & { sessionId: string }> {
+		const created = parseSessionSetup(await this.#request("session/new", { cwd, ...this.#setupParams(setup) }));
+		if (!created.sessionId) throw new AgyError("protocol", "session/new returned no sessionId");
+		return { ...created, sessionId: created.sessionId };
 	}
 
-	async loadSession(sessionId: string, cwd: string, mcpServers: readonly McpServer[]): Promise<SessionSetupResponse> {
-		return parseSessionSetup(await this.#request("session/load", { sessionId, cwd, mcpServers }, Math.max(this.launch.config.timeouts.requestMs, 120_000)));
+	async loadSession(sessionId: string, cwd: string, setup: SessionSetup = {}): Promise<SessionSetupResponse> {
+		return parseSessionSetup(await this.#request("session/load", { sessionId, cwd, ...this.#setupParams(setup) }, Math.max(this.launch.config.timeouts.requestMs, 120_000)));
 	}
 
-	async resumeSession(sessionId: string, cwd: string, mcpServers: readonly McpServer[]): Promise<SessionSetupResponse> {
-		return parseSessionSetup(await this.#request("session/resume", { sessionId, cwd, mcpServers }));
+	async resumeSession(sessionId: string, cwd: string, setup: SessionSetup = {}): Promise<SessionSetupResponse> {
+		return parseSessionSetup(await this.#request("session/resume", { sessionId, cwd, ...this.#setupParams(setup) }));
 	}
 
 	/**
 	 * A new conversation holding `sessionId`'s history through the turn that produced `messageId`
 	 * (agy's per-turn fork: `_meta.jetbrains.air.fork.messageId`, agy ≥ 1.5.29).
 	 */
-	async forkSession(sessionId: string, cwd: string, mcpServers: readonly McpServer[], messageId: string): Promise<SessionSetupResponse & { sessionId: string }> {
-		const setup = parseSessionSetup(
-			await this.#request("session/fork", { sessionId, cwd, mcpServers, _meta: { jetbrains: { air: { fork: { messageId } } } } }, Math.max(this.launch.config.timeouts.requestMs, 120_000)),
+	async forkSession(sessionId: string, cwd: string, messageId: string, setup: SessionSetup = {}): Promise<SessionSetupResponse & { sessionId: string }> {
+		const forked = parseSessionSetup(
+			await this.#request(
+				"session/fork",
+				{ sessionId, cwd, ...this.#setupParams(setup), _meta: { jetbrains: { air: { fork: { messageId } } } } },
+				Math.max(this.launch.config.timeouts.requestMs, 120_000),
+			),
 		);
-		if (!setup.sessionId) throw new AgyError("protocol", "session/fork returned no sessionId");
-		return { ...setup, sessionId: setup.sessionId };
+		if (!forked.sessionId) throw new AgyError("protocol", "session/fork returned no sessionId");
+		return { ...forked, sessionId: forked.sessionId };
+	}
+
+	/** `additionalDirectories` only when the runtime advertises them (an unknown field may be rejected). */
+	#setupParams(setup: SessionSetup): Record<string, unknown> {
+		const params: Record<string, unknown> = { mcpServers: setup.mcpServers ?? [] };
+		if (setup.additionalDirectories?.length && this.initialize.agentCapabilities?.sessionCapabilities?.additionalDirectories) {
+			params.additionalDirectories = setup.additionalDirectories;
+		}
+		return params;
 	}
 
 	async listSessions(cwd?: string): Promise<ListSessionsResponse> {

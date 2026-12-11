@@ -69,6 +69,13 @@ one Antigravity turn.
   existing sign-in. Credentials stay with `agy`; OMP stores only a marker.
 - Approvals follow your OMP approval settings (`tools.approvalMode`, `tools.approval`,
   `tools.restrictedFolders`). With the default mode, nothing asks.
+- `/plan` switches Antigravity to its plan mode (and back to the previous mode). A mode other than
+  `default` shows in the footer.
+- `/compact` runs Antigravity's own `/compact`.
+- `/usage` shows your Antigravity quotas (five-hour and weekly, per model group, from `agy usage`).
+- The session is named after Antigravity's conversation title until you name it yourself.
+- Directories added with `/add-dir` or `--add-dir` are part of Antigravity's workspace in new
+  conversations.
 
 Antigravity's tool calls are shown with OMP's own tool cards:
 
@@ -101,20 +108,22 @@ These calls run inside Antigravity. OMP displays them and never runs them itself
 | `/antigravity commands` | Run one of Antigravity's own slash commands. |
 | `/antigravity send <text>` | Send text to Antigravity as is. |
 | `/antigravity steer <text>` | Steer the running turn. |
-| `/antigravity compact` | Run Antigravity's `/compact`. |
+| `/antigravity compact` | Run Antigravity's `/compact` (same as `/compact`). |
 | `/antigravity delegate <task>` | Run a task on Antigravity in the Agent Hub. |
 | `/antigravity status` | Model, level, mode, context use and last error. |
 | `/antigravity refresh` | Discover models again. |
 | `/antigravity doctor` | Write a diagnostics report to `~/.omp/agent/antigravity-acp/doctor.md`. |
 | `/antigravity restart` | Stop the Antigravity processes. They start again on the next message. |
+| `/antigravity logout` | Sign out of Antigravity (`agy logout`). `/login` signs in again. |
 
 ### Sessions
 
-- `omp -c` and `/resume` continue the same Antigravity conversation.
+- `omp -c` and `/resume` continue the same Antigravity conversation. A conversation imported with
+  `/resume @agy` or `omp --from-agy` continues in Antigravity too (nothing is handed over again).
 - If the Antigravity conversation has not seen part of the OMP session (for example earlier
   messages answered by another model), that part is sent once with the next message.
 - A message whose turn already ran tools is not sent again automatically.
-- OMP compaction is skipped for these models. Antigravity manages its own context.
+- OMP's automatic compaction is skipped for these models: Antigravity manages its own context.
 - Rewinding, editing or forking the OMP branch forks the Antigravity conversation after the same
   turn (Antigravity's own per-turn fork), so it continues from exactly what the branch shows.
 - A message you type while Antigravity works goes into the running turn at once (Antigravity's

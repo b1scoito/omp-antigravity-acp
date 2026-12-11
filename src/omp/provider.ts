@@ -6,7 +6,7 @@
  * runs none of them and ends the turn (no nested loop).
  */
 
-import type { Api, AssistantMessageEventStream, Context, Model, OAuthLoginCallbacks, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessageEventStream, Context, Model, OAuthLoginCallbacks, SimpleStreamOptions, UsageProvider } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext, ProviderConfig, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { AgyError, asAgyError } from "../acp/errors.ts";
 import type { AgyConfig } from "../config/schema.ts";
@@ -22,6 +22,7 @@ import { liveToolSettler } from "./live-settle.ts";
 import { askResult } from "./tools.ts";
 import { createPermissionAsker } from "./permissions.ts";
 import { MessageWriter } from "./writer.ts";
+import { isRecord } from "../util/guards.ts";
 
 import { API_ID } from "./ids.ts";
 import { LOGIN_MARKER } from "./login.ts";
@@ -78,6 +79,8 @@ export interface ProviderDeps {
 	executedMarker: symbol | undefined;
 	/** `/login`: the official `agy login`; resolves to the marker OMP stores. */
 	login(callbacks: OAuthLoginCallbacks): Promise<string>;
+	/** Account quotas for OMP's usage views (`agy usage`). */
+	usage?: UsageProvider;
 }
 
 /** A running Antigravity turn between two OMP replies, and what it produced meanwhile. */
@@ -281,7 +284,9 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				if (fresh.length > 0 && (!result || result.outcome === "completed")) {
 					// Before prepare: a re-run of an input that already ran tools must not open or restore anything.
 					deps.manager.assertNotDelivered(sessionId, input.key);
-					const prepared = await deps.manager.prepare(sessionId, cwd, input.payload, config);
+					// A session imported from Antigravity (`/resume @agy`, `omp --from-agy`) continues that conversation.
+					const imported = input.payload ? undefined : importedConversation(ctx, cwd);
+					const prepared = await deps.manager.prepare(sessionId, cwd, input.payload ?? imported, config, workspaceDirectories(ctx));
 					session = prepared.session;
 					// Hand over what this Antigravity conversation has not seen: the branch from before it
 					// started (once), and what other models said since its last turn.
@@ -291,7 +296,11 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 						? []
 						: session.turns === 0
 							? messages.slice(0, input.start)
-							: [...(priorHistory ? historyBefore(messages, input.start, session.agySessionId) : []), ...unseenMessages(messages, input.since, input.start)];
+							: [
+									...(priorHistory ? historyBefore(messages, input.start, session.agySessionId) : []),
+									// An imported transcript is that conversation's own history.
+									...unseenMessages(messages, imported ? input.start : input.since, input.start),
+								];
 					const built = buildHandoff(history);
 					const handoff = built && built.type === "text" && built.text !== session.lastHandoff ? built : undefined;
 					const prompt = handoff ? [handoff, ...fresh] : fresh;
@@ -342,6 +351,31 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 	};
 }
 
+/** Workspace roots besides cwd (`/add-dir`, `--add-dir`); the live session manager has them. */
+function workspaceDirectories(ctx: ExtensionContext | undefined): string[] {
+	const manager: unknown = ctx?.sessionManager;
+	if (!isRecord(manager) || typeof manager.getAdditionalDirectories !== "function") return [];
+	const directories: unknown = manager.getAdditionalDirectories();
+	return Array.isArray(directories) ? directories.filter((d): d is string => typeof d === "string") : [];
+}
+
+/** The Antigravity conversation an OMP session was imported from (OMP's `foreign_session_import` entry). */
+function importedConversation(ctx: ExtensionContext | undefined, cwd: string): AgyPayload | undefined {
+	let branch: readonly unknown[];
+	try {
+		branch = ctx?.sessionManager.getBranch() ?? [];
+	} catch {
+		return undefined;
+	}
+	for (const entry of branch) {
+		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== "foreign_session_import" || !isRecord(entry.data)) continue;
+		const { source, sourceId, sourceCwd } = entry.data;
+		if (source !== "agy" || typeof sourceId !== "string" || (sourceCwd !== undefined && sourceCwd !== cwd)) return undefined;
+		return { type: "ompAntigravityAcp", v: 1, sessionId: sourceId, cwd, digest: `imported:${sourceId}`, turns: 1, history: true };
+	}
+	return undefined;
+}
+
 export function providerConfig(deps: ProviderDeps, models: ProviderModelConfig[]): ProviderConfig {
 	return {
 		baseUrl: BASE_URL,
@@ -352,5 +386,6 @@ export function providerConfig(deps: ProviderDeps, models: ProviderModelConfig[]
 		streamSimple: createStreamSimple(deps),
 		models,
 		oauth: { name: "Antigravity (agy CLI)", login: deps.login },
+		...(deps.usage ? { usage: deps.usage } : {}),
 	};
 }

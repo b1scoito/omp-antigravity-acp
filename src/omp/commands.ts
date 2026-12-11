@@ -10,7 +10,7 @@ import { compareWithCli } from "../models/discovery.ts";
 import { rosterModel } from "../models/roster.ts";
 import { checkTarget } from "../models/selection.ts";
 import { buildChildEnv } from "../runtime/process.ts";
-import { listCliModels, probeAgyVersion, resolveAgyBinary } from "../runtime/binary.ts";
+import { listCliModels, probeAgyVersion, resolveAgyBinary, runAgyCommand as runAgyCli } from "../runtime/binary.ts";
 import { join } from "node:path";
 import { startDelegate } from "./agent-hub.ts";
 import { PROVIDER_ID } from "./ids.ts";
@@ -37,6 +37,7 @@ const SUBCOMMANDS: Subcommand[] = [
 	{ name: "refresh", description: "Re-discover Antigravity models" },
 	{ name: "doctor", description: "Diagnostics report" },
 	{ name: "restart", description: "Stop Antigravity runtimes (they restart on next use)" },
+	{ name: "logout", description: "Sign out of Antigravity (agy logout)" },
 ];
 
 const ESCALATING_MODES_CONFIRM = "This mode lets Antigravity approve actions itself (its own rules decide what still asks). Continue?";
@@ -115,6 +116,8 @@ async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionC
 			ctx.ui.notify("Antigravity stopped; it starts again on the next prompt.", "info");
 			return;
 		}
+		case "logout":
+			return logout(state, ctx);
 		case "model":
 		case "models":
 			return selectModel(pi, state, ctx, rest);
@@ -150,6 +153,19 @@ async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionC
 		default:
 			throw new AgyError("protocol", `Unknown subcommand "${sub}"`);
 	}
+}
+
+/** The official `agy logout`: Antigravity forgets its saved sign-in; OMP's `/login` signs in again. */
+async function logout(state: ExtensionState, ctx: ExtensionCommandContext): Promise<void> {
+	if (!(await ctx.ui.confirm("Sign out of Antigravity", "Stops Antigravity in OMP and runs `agy logout`, which clears its saved sign-in for every agy client on this machine. Continue?"))) return;
+	const { config } = state.loadConfig(ctx.cwd);
+	ctx.ui.setWorkingMessage("Signing out of Antigravity…");
+	await state.manager.shutdownAll();
+	const result = await runAgyCli(resolveAgyBinary(config.agyPath).realPath, ["logout"], buildChildEnv(config), 30_000);
+	if (result.exitCode !== 0) {
+		throw new AgyError("auth-required", `\`agy logout\` failed${result.timedOut ? " (timed out)" : `: ${(result.stderr || result.stdout).trim().slice(0, 300)}`}`);
+	}
+	ctx.ui.notify("Signed out of Antigravity. Use /login → \"Antigravity (agy CLI)\" to sign in again.", "info");
 }
 
 function requireAgyModel(ctx: ExtensionCommandContext): void {

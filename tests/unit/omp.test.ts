@@ -55,6 +55,9 @@ describe("extractInput", () => {
 				]),
 				user("Continue.", 3, true),
 				{ role: "developer", content: "<system-reminder>3 todos remain</system-reminder>", timestamp: 4 } as Message,
+				// OMP's plan workflow for its own tools: Antigravity's plan mode has its own.
+				{ role: "developer", content: "<critical>\nPlan mode active.\n- Working tree read-only", timestamp: 5 } as Message,
+				user("<system-reminder>\nPlan mode turn ended without a required tool call.\n</system-reminder>", 6),
 			]),
 			true,
 		);

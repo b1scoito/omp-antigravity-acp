@@ -36,6 +36,11 @@ export interface TurnInput {
 const DATE_CWD_REMINDER = /^\s*<system-reminder>\s*Today: [\s\S]*<\/system-reminder>\s*$/;
 /** OMP wraps a message typed during a turn in a steering notice addressed to its own model. */
 const STEERING_ENVELOPE = /^\s*<system-notice>\s*User interjection during work:[\s\S]*?<\/system-notice>\s*\n?/;
+/**
+ * OMP's plan-mode instructions and reminders, written for OMP's own tools and plan file. On an
+ * Antigravity model OMP's plan mode is Antigravity's plan mode, which has its own.
+ */
+const OMP_PLAN_MODE = /^\s*(?:<critical>\s*Plan mode active\.|<system-reminder>\s*Plan mode turn ended without a required tool call\.)/;
 /** OMP's compaction summary as it reaches providers: a fixed preamble around `<summary>`. */
 const COMPACTION_SUMMARY = /<summary>\n?([\s\S]*?)\n?<\/summary>/;
 
@@ -50,7 +55,7 @@ export function isJobNotice(block: ContentBlock): boolean {
 }
 
 function userText(text: string): string | undefined {
-	if (DATE_CWD_REMINDER.test(text)) return undefined;
+	if (DATE_CWD_REMINDER.test(text) || OMP_PLAN_MODE.test(text)) return undefined;
 	const stripped = text.replace(STEERING_ENVELOPE, "");
 	return stripped.length > 0 ? stripped : undefined;
 }
@@ -95,7 +100,7 @@ export function extractInput(context: Context, imagesSupported: boolean): TurnIn
 	for (const message of trailing) {
 		if (message.role === "developer") {
 			const text = typeof message.content === "string" ? message.content : message.content.flatMap(p => (p.type === "text" ? [p.text] : [])).join("\n");
-			if (text.trim()) blocks.push({ type: "text", text });
+			if (text.trim() && !OMP_PLAN_MODE.test(text)) blocks.push({ type: "text", text });
 			continue;
 		}
 		if (message.role === "user") blocks.push(...userBlocks(message, imagesSupported));

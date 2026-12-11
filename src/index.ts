@@ -21,11 +21,14 @@ import { RosterStore } from "./models/store.ts";
 import { registerCommands } from "./omp/commands.ts";
 import { PROVIDER_ID } from "./omp/ids.ts";
 import { ompMcpServers } from "./omp/mcp.ts";
+import { syncSessionInfo } from "./omp/session-info.ts";
+import { agyUsageProvider } from "./omp/usage.ts";
 import { applyProviderIcon } from "./omp/icon.ts";
 import { agyLogin } from "./omp/login.ts";
 import { providerConfig, providerModels, type ProviderDeps, steerReply } from "./omp/provider.ts";
 import { buildChildEnv } from "./runtime/process.ts";
-import { probeAgyVersion, resolveAgyBinary } from "./runtime/binary.ts";
+import { probeAgyVersion, resolveAgyBinary, runAgyCommand } from "./runtime/binary.ts";
+import { asAgyError } from "./acp/errors.ts";
 import { type ExtensionState, sessionIdOf } from "./omp/state.ts";
 import { SessionManager } from "./sessions/manager.ts";
 import { PLUGIN_VERSION } from "./version.ts";
@@ -69,6 +72,9 @@ function createState(pi: ExtensionAPI): ExtensionState {
 		cliModels: undefined,
 		startupDiscovery: undefined,
 		mcp: undefined,
+		apis: new Map(),
+		titles: new Map(),
+		modeBeforePlan: new Map(),
 		loadConfig: configFor,
 		manager: new SessionManager({
 			clientVersion: PLUGIN_VERSION,
@@ -78,6 +84,7 @@ function createState(pi: ExtensionAPI): ExtensionState {
 			recordError: error => {
 				state.lastError = error;
 			},
+			onSessionInfo: session => syncSessionInfo(state, session),
 			mcpServers: async (cwd, config, runtime) => {
 				if (!config.forwardMcpServers) return [];
 				const { servers, skipped } = await ompMcpServers({ cwd, agentDir, http: runtime.initialize.agentCapabilities?.mcpCapabilities?.http === true });
@@ -118,6 +125,11 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 			void state.manager.refreshRoster(cwd, config).catch(() => {});
 			return marker;
 		},
+		usage: agyUsageProvider(async (args, timeoutMs) => {
+			const { config } = state.loadConfig(process.cwd());
+			const result = await runAgyCommand(resolveAgyBinary(config.agyPath).realPath, args, buildChildEnv(config), timeoutMs);
+			return result.exitCode === 0 ? result.stdout : undefined;
+		}),
 	};
 
 	const register = () => {
@@ -136,7 +148,9 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 
 	const track = (ctx: ExtensionContext) => {
 		const id = sessionIdOf(ctx);
-		if (id) state.contexts.set(id, ctx);
+		if (!id) return;
+		state.contexts.set(id, ctx);
+		state.apis.set(id, pi);
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -178,17 +192,45 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		if (ctx.model?.provider !== PROVIDER_ID || event.images?.length) return undefined;
 		const text = event.text.trim();
 		const id = sessionIdOf(ctx);
-		if (!id || !text || text.startsWith("/") || text.startsWith("!")) return undefined;
+		if (!id || !text) return undefined;
+		// OMP's /compact on an Antigravity model runs Antigravity's own /compact (it owns the context).
+		if (text === "/compact" || text.startsWith("/compact ")) {
+			track(ctx);
+			void pi.sendUserMessage(text);
+			return { handled: true };
+		}
+		if (text.startsWith("/") || text.startsWith("!")) return undefined;
 		steerReply(state.manager, id, [{ type: "text", text }]);
 		return undefined;
 	});
 
+	// OMP's plan mode on an Antigravity model is Antigravity's plan mode; leaving it restores the previous mode.
+	pi.on("mode_changed", (event, ctx) => {
+		if (ctx.model?.provider !== PROVIDER_ID) return;
+		const id = sessionIdOf(ctx);
+		const was = event.previous.plan.status === "active";
+		const now = event.state.plan.status === "active";
+		if (!id || was === now) return;
+		track(ctx);
+		void (async () => {
+			const { config } = state.loadConfig(ctx.cwd);
+			const current = state.manager.session(id)?.state.mode;
+			if (now) {
+				if (current && current !== "plan") state.modeBeforePlan.set(id, current);
+				await state.manager.setModeOverride(id, "plan");
+			} else {
+				await state.manager.setModeOverride(id, state.modeBeforePlan.get(id) ?? config.mode ?? "default");
+				state.modeBeforePlan.delete(id);
+			}
+		})().catch((error: unknown) => {
+			state.lastError = asAgyError(error).toRecord();
+			ctx.ui.notify(`Antigravity plan mode: ${asAgyError(error).message}`, "warning");
+		});
+	});
+
+	// Automatic compaction: Antigravity compacts its own context when it needs to.
 	pi.on("session_before_compact", (_event, ctx) => {
 		if (ctx.model?.provider !== PROVIDER_ID) return undefined;
-		ctx.ui.notify(
-			"Antigravity manages its own context, so OMP compaction is skipped for agy models. Use /antigravity compact for Antigravity's native /compact.",
-			"info",
-		);
 		return { cancel: true };
 	});
 
@@ -197,6 +239,9 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		if (id) {
 			state.manager.release(id);
 			state.contexts.delete(id);
+			state.apis.delete(id);
+			state.titles.delete(id);
+			state.modeBeforePlan.delete(id);
 		}
 		// A subagent binding's listener would otherwise outlive it; the main binding lives for the process.
 		if (ctx.agent?.kind === "sub") unsubscribe();

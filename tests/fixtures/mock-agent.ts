@@ -205,7 +205,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 				agentCapabilities: {
 					loadSession: true,
 					promptCapabilities: { image: true, audio: false, embeddedContext: true },
-					sessionCapabilities: { resume: {}, close: {}, list: {}, load: {}, fork: {} },
+					sessionCapabilities: { resume: {}, close: {}, list: {}, load: {}, fork: {}, additionalDirectories: {} },
 					mcpCapabilities: { http: true },
 					_meta: { antigravity: { tier: true } },
 				},
