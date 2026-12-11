@@ -215,6 +215,7 @@ async function doctor(state: ExtensionState, ctx: ExtensionCommandContext): Prom
 		rosterCachedOnly: state.roster.cachedOnly,
 		...(state.lastError ? { lastError: state.lastError } : {}),
 		...(state.protocolLogPath ? { protocolLogPath: state.protocolLogPath } : {}),
+		...(state.mcp ? { mcp: state.mcp } : {}),
 	};
 	ctx.ui.setWorkingMessage("Running Antigravity diagnostics…");
 	{

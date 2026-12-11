@@ -87,7 +87,16 @@ OMP's `PATH`, then at the installer's location (`~/.local/bin/agy`, or
 
 Antigravity runs long commands, subagents and workflows in the background and keeps the turn open
 until they report back. OMP's working indicator shows what it is waiting on; the turn is not
-cancelled for silence meanwhile. Press Esc to stop waiting.
+cancelled for silence meanwhile. After `timeouts.backgroundAfterMs` the reply ends and the work
+shows as OMP background jobs (the job list, `proc://`); the next reply continues the turn when one
+finishes. Cancelling one of those jobs, or pressing Esc while a reply streams, cancels the turn.
+
+## An MCP server is missing in Antigravity
+
+Antigravity gets the servers of OMP's own MCP files only (not servers OMP imports from Claude Code,
+Codex, OpenCode or plugins), and not servers that use OMP-managed sign-in, `sse`, or `cwd`.
+`/antigravity doctor` lists what was forwarded and why the rest was skipped. A changed MCP
+configuration applies to the next Antigravity session (`/antigravity restart`).
 
 ## Startup problems
 

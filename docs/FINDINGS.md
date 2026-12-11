@@ -153,6 +153,12 @@ prompt whose turn ran tools is never re-sent automatically. No prompt "cloaking"
   within ~10 ms; the session stays usable.
 * A second `session/prompt` during a turn makes agy answer the first one immediately with
   `end_turn` (no usage) and continue; the second prompt's answer ends the combined turn.
+* `session/fork` with `_meta: {jetbrains: {air: {fork: {messageId}}}}` branches the conversation after
+  the turn that produced `messageId` (a `step-N` id from `agent_message_chunk`/`agent_thought_chunk`);
+  without the meta it copies the whole conversation; unknown ids fail with `-32602`. Verified: after
+  turns "remember APPLE" and "remember BANANA", a fork at the first turn's id knows only APPLE.
+* `mcpServers` on `session/new`/`resume`/`load`/`fork` are started by agy (stdio, and http per
+  `mcpCapabilities`); their tools reach the model as MCP tools (`MCP Tool <name>` in OMP).
 * `session/list` ignores its `cwd` filter and returns conversations of every project; this client
   filters by `cwd` itself. Never-prompted sessions are not listed.
 * `agy acp` exits on stdin EOF (no orphan when the host dies).
@@ -181,6 +187,13 @@ prompt whose turn ran tools is never re-sent automatically. No prompt "cloaking"
 * OMP prepends its date/cwd `<system-reminder>` to the first user turn and wraps messages typed
   during a turn in a `<system-notice>User interjection …</system-notice>` envelope; both are OMP
   harness text addressed to OMP's own model and are not forwarded.
+* OMP offers providers its queued steering mid-response (`StreamOptions.liveSteering`) only when the
+  OpenAI-specific setting `providers.openaiLiveSteering` is on (default off). Typed messages are
+  therefore taken from the `input` event: the text is steered into the running Antigravity turn,
+  the reply ends, and OMP delivers its queued copy at that boundary (recognised, not sent again).
+* `ctx.startAsyncJob` jobs hold OMP's run open like native background jobs (job list, `proc://`, the
+  waiting view); a job that completes is delivered as a `<system-notice>Background job … has
+  completed` message that starts the next provider call. Cancelled extension jobs are not delivered.
 * `/retry` and OMP's length/overflow recovery remove the last reply and send the same user message
   again; this extension refuses such a re-send (`replay-refused`) because the first one may already
   have run tools, and reports `max_tokens` as a normal stop with a notice so the length recovery is

@@ -33,6 +33,11 @@ export interface Timeouts {
 	cancelGraceMs: number;
 	/** Silence after which the status line reports that the runtime is quiet (not dead). */
 	quietNoticeMs: number;
+	/**
+	 * Silence while Antigravity waits on its own running work after which the reply ends and that work
+	 * shows as OMP background jobs (the next reply continues the turn). 0 = keep the reply open.
+	 */
+	backgroundAfterMs: number;
 }
 
 export interface AgyConfig {
@@ -54,6 +59,8 @@ export interface AgyConfig {
 	restoreSessions: boolean;
 	/** Discover models in the background at startup when none are cached or the installed agy version changed. */
 	discoverOnStartup: boolean;
+	/** Give Antigravity sessions the MCP servers of OMP's own MCP configuration. */
+	forwardMcpServers: boolean;
 	timeouts: Timeouts;
 	maxProcesses: number;
 	idleShutdownMs: number;
@@ -73,6 +80,7 @@ export const DEFAULT_CONFIG: AgyConfig = {
 	toolRendering: "native",
 	restoreSessions: true,
 	discoverOnStartup: true,
+	forwardMcpServers: true,
 	timeouts: {
 		startupMs: 60_000,
 		requestMs: 30_000,
@@ -81,6 +89,7 @@ export const DEFAULT_CONFIG: AgyConfig = {
 		turnMs: 0,
 		cancelGraceMs: 10_000,
 		quietNoticeMs: 30_000,
+		backgroundAfterMs: 30_000,
 	},
 	maxProcesses: 4,
 	idleShutdownMs: 10 * 60_000,
@@ -171,6 +180,7 @@ const KEY_SCOPE: Record<string, boolean> = {
 	toolRendering: false,
 	restoreSessions: false,
 	discoverOnStartup: false,
+	forwardMcpServers: false,
 	timeouts: false,
 	maxProcesses: true,
 	idleShutdownMs: false,
@@ -229,6 +239,13 @@ function applyLayer(base: AgyConfig, layer: Record<string, unknown>, path: strin
 	}
 	next.restoreSessions = bool(layer, "restoreSessions", path) ?? next.restoreSessions;
 	next.discoverOnStartup = bool(layer, "discoverOnStartup", path) ?? next.discoverOnStartup;
+	const forward = bool(layer, "forwardMcpServers", path);
+	if (forward !== undefined) {
+		if (scope === "project" && forward && !next.forwardMcpServers) {
+			throw new ConfigError(`${path}: a project config cannot enable "forwardMcpServers"`);
+		}
+		next.forwardMcpServers = forward;
+	}
 	if (layer.timeouts !== undefined) {
 		if (!isRecord(layer.timeouts)) throw new ConfigError(`${path}: "timeouts" must be an object`);
 		for (const key of Object.keys(layer.timeouts)) {

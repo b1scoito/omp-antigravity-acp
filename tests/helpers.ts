@@ -5,7 +5,7 @@ import type { RequestPermissionResponse } from "../src/acp/types.ts";
 import { type AgyConfig, DEFAULT_CONFIG } from "../src/config/schema.ts";
 import { type DiagnosticSink, NULL_SINK } from "../src/diagnostics/logger.ts";
 import { RosterStore } from "../src/models/store.ts";
-import { SessionManager } from "../src/sessions/manager.ts";
+import { type ManagerDeps, SessionManager } from "../src/sessions/manager.ts";
 import type { PermissionAsker, ToolEvent, TurnSink } from "../src/sessions/turn.ts";
 
 export const MOCK_AGENT = join(import.meta.dir, "fixtures", "mock-agent.ts");
@@ -32,7 +32,7 @@ export interface Harness {
 	cleanup(): Promise<void>;
 }
 
-export function harness(scenario: Record<string, unknown> = {}, diagnostics: DiagnosticSink = NULL_SINK): Harness {
+export function harness(scenario: Record<string, unknown> = {}, diagnostics: DiagnosticSink = NULL_SINK, deps: Partial<ManagerDeps> = {}): Harness {
 	const dir = tempDir();
 	const roster = new RosterStore(dir.path);
 	const errors: string[] = [];
@@ -43,6 +43,7 @@ export function harness(scenario: Record<string, unknown> = {}, diagnostics: Dia
 		roster,
 		recordError: error => errors.push(`${error.kind}: ${error.message}`),
 		commandOverride: [process.execPath, MOCK_AGENT, JSON.stringify(scenario)],
+		...deps,
 	});
 	return {
 		manager,

@@ -450,6 +450,11 @@ export function unfinishedToolResult(id: string, toolName: string): ToolResultMe
 	};
 }
 
+/** A call still running when its reply ended because the Antigravity turn goes on in the next one. */
+export function continuingToolResult(id: string, toolName: string, note: string): ToolResultMessage {
+	return { role: "toolResult", toolCallId: id, toolName, content: [{ type: "text", text: note }], isError: false, timestamp: Date.now() };
+}
+
 /** The user's answers to an `ask` call (undefined: not answered here; the question stays in the reply). */
 export function askResult(id: string, answers: Array<{ question: AskQuestion; answer: string }> | undefined): ToolResultMessage {
 	return {

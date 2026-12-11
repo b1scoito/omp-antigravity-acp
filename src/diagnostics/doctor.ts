@@ -33,6 +33,8 @@ export interface DoctorInput {
 	cliModelsError?: string;
 	lastError?: AgyErrorRecord;
 	protocolLogPath?: string;
+	/** OMP MCP servers given to the latest Antigravity session (names only) and those skipped. */
+	mcp?: { cwd: string; forwarded: string[]; skipped: Array<{ name: string; reason: string }> };
 }
 
 function yesNo(value: unknown): string {
@@ -112,7 +114,7 @@ export function renderDoctor(input: DoctorInput): string {
 					["session/resume", yesNo(sessionCaps.resume)],
 					["session/list", yesNo(sessionCaps.list)],
 					["session/close", yesNo(sessionCaps.close)],
-					["session/fork (unstable)", yesNo(sessionCaps.fork)],
+					["session/fork", yesNo(sessionCaps.fork)],
 					["additionalDirectories", yesNo(sessionCaps.additionalDirectories)],
 					["prompt: image / audio / embedded context", `${yesNo(caps.promptCapabilities?.image)} / ${yesNo(caps.promptCapabilities?.audio)} / ${yesNo(caps.promptCapabilities?.embeddedContext)}`],
 					["MCP: http / sse", `${yesNo(caps.mcpCapabilities?.http)} / ${yesNo(caps.mcpCapabilities?.sse)}`],
@@ -189,6 +191,14 @@ export function renderDoctor(input: DoctorInput): string {
 			),
 			"",
 		);
+	}
+
+	out.push("## MCP servers from OMP", "");
+	if (!input.config.forwardMcpServers) out.push("Not forwarded (`forwardMcpServers: false`).", "");
+	else if (!input.mcp) out.push("No Antigravity session opened yet in this OMP process.", "");
+	else {
+		out.push(`- project: \`${input.mcp.cwd}\``, `- forwarded: ${input.mcp.forwarded.length ? input.mcp.forwarded.map(name => `\`${name}\``).join(", ") : "none"}`, "");
+		if (input.mcp.skipped.length) out.push(table(["server", "not forwarded because"], input.mcp.skipped.map(s => [s.name, s.reason])), "");
 	}
 
 	out.push("## Last error", "");

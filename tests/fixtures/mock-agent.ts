@@ -205,7 +205,8 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 				agentCapabilities: {
 					loadSession: true,
 					promptCapabilities: { image: true, audio: false, embeddedContext: true },
-					sessionCapabilities: { resume: {}, close: {}, list: {}, load: {} },
+					sessionCapabilities: { resume: {}, close: {}, list: {}, load: {}, fork: {} },
+					mcpCapabilities: { http: true },
 					_meta: { antigravity: { tier: true } },
 				},
 				agentInfo: { name: "Mock ACP Server", version: "9.9.9" },
@@ -228,6 +229,17 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 			const state = newState(); // like agy 1.5.29: model/level are not restored
 			sessions.set(sessionId, state);
 			if (method === "session/load") await notify(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "earlier" } });
+			return setup(sessionId, state);
+		}
+		case "session/fork": {
+			// Like agy 1.5.29: branches after the turn holding `_meta.jetbrains.air.fork.messageId`.
+			const meta = params._meta as { jetbrains?: { air?: { fork?: { messageId?: unknown } } } } | undefined;
+			if (typeof meta?.jetbrains?.air?.fork?.messageId !== "string") throw new RpcFailure(-32602, "fork needs a messageId");
+			const source = String(params.sessionId);
+			if (!sessions.has(source) && !source.startsWith("mock-")) throw new RpcFailure(-32002, `Resource not found: ${source}`);
+			const sessionId = `mock-${++sessionCounter}`;
+			const state = newState();
+			sessions.set(sessionId, state);
 			return setup(sessionId, state);
 		}
 		case "session/list":

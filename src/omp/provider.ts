@@ -12,9 +12,12 @@ import { AgyError, asAgyError } from "../acp/errors.ts";
 import type { AgyConfig } from "../config/schema.ts";
 import type { Roster } from "../models/roster.ts";
 import type { RosterStore } from "../models/store.ts";
-import type { AgyPayload, SessionManager } from "../sessions/manager.ts";
+import type { ContentBlock } from "../acp/types.ts";
+import { TurnBuffer } from "../sessions/buffer.ts";
+import type { AgyPayload, LiveSession, SessionManager, TurnOutcome, TurnRun } from "../sessions/manager.ts";
 import { answerPrompt, askUser } from "./ask.ts";
-import { buildHandoff, extractInput, historyBefore, unseenMessages } from "./input.ts";
+import { BackgroundWait } from "./background.ts";
+import { buildHandoff, extractInput, historyBefore, isJobNotice, unseenMessages, userBlocks } from "./input.ts";
 import { liveToolSettler } from "./live-settle.ts";
 import { askResult } from "./tools.ts";
 import { createPermissionAsker } from "./permissions.ts";
@@ -58,6 +61,10 @@ export function providerModels(roster: Roster | undefined, imagesSupported: bool
 
 /** Questions answered in one reply before the rest are left in Antigravity's text. */
 const MAX_QUESTION_ROUNDS = 8;
+/** Result of a call still running when its reply ends while the Antigravity turn goes on. */
+const CONTINUES = "Still running; Antigravity continues with it in the next reply.";
+/** How often a streaming reply checks whether Antigravity only waits on its background work (at most). */
+const WAIT_POLL_MS = 1_000;
 
 export interface ProviderDeps {
 	manager: SessionManager;
@@ -73,7 +80,53 @@ export interface ProviderDeps {
 	login(callbacks: OAuthLoginCallbacks): Promise<string>;
 }
 
+/** A running Antigravity turn between two OMP replies, and what it produced meanwhile. */
+interface Detached {
+	session: LiveSession;
+	run: TurnRun;
+	buffer: TurnBuffer;
+	/** Antigravity's running work as OMP background jobs (they wake the next reply). */
+	wait: BackgroundWait | undefined;
+	/** Steering already sent into the turn: its OMP message arrives as the next input. */
+	steered: Set<string>;
+}
+
+/**
+ * One OMP reply. A reply normally carries one Antigravity turn; the turn continues in the next reply
+ * when the user steers it (OMP's live steering: the steering message is recorded between the two) or
+ * when Antigravity only waits on its background work (the reply ends like an OMP agent's that started
+ * background jobs; the jobs wake the next one).
+ */
+/** Per runtime pool: the provider is re-registered whenever the roster changes. */
+const DETACHED = new WeakMap<SessionManager, Map<string, Detached>>();
+/** Streaming replies that can take steering now, per OMP session. */
+const STEERABLE = new WeakMap<SessionManager, Map<string, (blocks: ContentBlock[]) => boolean>>();
+
+function registry<T>(map: WeakMap<SessionManager, Map<string, T>>, manager: SessionManager): Map<string, T> {
+	const existing = map.get(manager);
+	if (existing) return existing;
+	const created = new Map<string, T>();
+	map.set(manager, created);
+	return created;
+}
+
+/**
+ * Send what the user just typed into the Antigravity turn streaming in `sessionId`, ending the reply
+ * there. OMP still queues the message itself; the reply it then requests continues the turn (the
+ * message is not sent again). False when no reply can take it now (it is delivered as usual).
+ */
+export function steerReply(manager: SessionManager, sessionId: string, blocks: ContentBlock[]): boolean {
+	return registry(STEERABLE, manager).get(sessionId)?.(blocks) ?? false;
+}
+
+/** Steering is recognised by its text when OMP delivers it (OMP trims and envelopes typed text). */
+function steeringKey(block: ContentBlock): string | undefined {
+	return block.type === "text" ? block.text.trim() : undefined;
+}
+
 export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConfig["streamSimple"]> {
+	const detached = registry(DETACHED, deps.manager);
+	const steerable = registry(STEERABLE, deps.manager);
 	return (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 		const stream = deps.createStream();
 		const sessionId = options?.sessionId;
@@ -93,6 +146,85 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 			onToolSettled: liveToolSettler(options),
 			onStatus: text => ctx?.ui.setWorkingMessage(text),
 		});
+
+		/** Await the turn's end, or end this reply where the turn moves on to the next one (undefined). */
+		const drive = async (session: LiveSession, run: TurnRun, held: BackgroundWait | undefined, agyConfig: AgyConfig): Promise<TurnOutcome | undefined> => {
+			const stop = new AbortController();
+			const split = Promise.withResolvers<{ steer?: ContentBlock[] }>();
+			const live = () => session.turn === run.turn && (run.turn.phase === "generating" || run.turn.phase === "tool-running");
+			const steerNow = (blocks: ContentBlock[]): boolean => {
+				if (!live() || writer.openQuestions.length > 0) return false;
+				try {
+					run.turn.steer(blocks);
+				} catch {
+					return false;
+				}
+				split.resolve({ steer: blocks });
+				return true;
+			};
+			steerable.set(session.ompSessionId, steerNow);
+			const timer = setInterval(() => {
+				const after = agyConfig.timeouts.backgroundAfterMs;
+				if (after <= 0 || !ctx?.startAsyncJob || !live() || writer.openQuestions.length > 0) return;
+				if (run.turn.waitingOn() && run.turn.quietMs >= after) split.resolve({});
+			}, Math.min(WAIT_POLL_MS, Math.max(25, agyConfig.timeouts.backgroundAfterMs / 4)));
+			timer.unref?.();
+			const steering = options?.liveSteering;
+			if (steering) {
+				void (async () => {
+					while (!stop.signal.aborted) {
+						await steering.wait(stop.signal);
+						if (stop.signal.aborted) return;
+						if (!live() || writer.openQuestions.length > 0) {
+							await Bun.sleep(WAIT_POLL_MS);
+							continue;
+						}
+						const claim = await steering.claim(stop.signal).catch(() => undefined);
+						if (!claim) continue;
+						const blocks = claim.messages.flatMap(message => userBlocks(message, false)).filter(block => !isJobNotice(block));
+						if (blocks.length === 0 || !steerNow(blocks)) {
+							claim.reject();
+							continue;
+						}
+						claim.accept();
+						return;
+					}
+				})();
+			}
+			try {
+				const outcome = await Promise.race([run.done.then(result => ({ result })), split.promise]);
+				if ("result" in outcome) return outcome.result;
+				const steer = outcome.steer;
+				const payload = deps.manager.splitTurn(session, steer);
+				const buffer = new TurnBuffer();
+				run.turn.setSink(buffer);
+				run.turn.bindSignal(undefined);
+				let wait = held;
+				if (!steer && ctx?.startAsyncJob) {
+					if (!wait) {
+						const created = new BackgroundWait(ctx, () => void run.turn.cancel(new AgyError("cancelled", "An Antigravity background job was cancelled in OMP")));
+						const unobserve = run.turn.observe(activity => created.activity(activity));
+						void run.done.then(result => {
+							unobserve();
+							created.finished(result.outcome === "completed" ? "Antigravity finished its turn." : `Antigravity's turn ended (${result.outcome}).`);
+							// Nothing left to show for a cancelled turn nobody is waiting on.
+							if (result.outcome === "cancelled" && detached.get(session.ompSessionId)?.run === run) detached.delete(session.ompSessionId);
+						});
+						wait = created;
+					}
+					wait.detach(run.turn.runningTools);
+				}
+				detached.set(session.ompSessionId, { session, run, buffer, wait, steered: new Set((steer ?? []).flatMap(block => steeringKey(block) ?? [])) });
+				writer.addUsage(undefined, session.usage);
+				writer.finish(payload, CONTINUES);
+				return undefined;
+			} finally {
+				if (steerable.get(session.ompSessionId) === steerNow) steerable.delete(session.ompSessionId);
+				clearInterval(timer);
+				stop.abort();
+			}
+		};
+
 		void (async () => {
 			let payload: AgyPayload | undefined;
 			try {
@@ -105,38 +237,81 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					);
 				}
 				const input = extractInput(context, deps.imagesSupported());
-				// Before prepare: a re-run of an input that already ran tools must not open or restore anything.
-				deps.manager.assertNotDelivered(sessionId, input.key);
-				const { session } = await deps.manager.prepare(sessionId, cwd, input.payload, config);
-				// Hand over what this Antigravity conversation has not seen: the branch from before it
-				// started (once), and what other models said since its last turn.
-				const messages = context.messages;
-				const priorHistory = !session.historyComplete;
-				const history =
-					session.turns === 0
-						? messages.slice(0, input.start)
-						: [
-								...(priorHistory ? historyBefore(messages, input.start, session.agySessionId) : []),
-								...unseenMessages(messages, input.since, input.start),
-							];
-				const built = buildHandoff(history);
-				const handoff = built && built.type === "text" && built.text !== session.lastHandoff ? built : undefined;
-				const prompt = handoff ? [handoff, ...input.blocks] : input.blocks;
-				const level = options?.reasoning === undefined || !model.reasoning ? undefined : String(options.reasoning);
-				await deps.manager.select(session, { modelId: model.id, ...(level ? { level } : {}) });
+				// OMP's wake-up after Antigravity work it showed as jobs: Antigravity already has those results.
+				let fresh = input.blocks.filter(block => !isJobNotice(block));
 				const asker = createPermissionAsker(() => deps.contextFor(sessionId), cwd);
-				// Recorded in this turn's payload, so a restored conversation does not get it again.
-				session.historyComplete = true;
-				let result;
-				try {
-					result = await deps.manager.runTurn(session, prompt, input.key, writer, asker, options?.signal, config);
-				} catch (error) {
-					session.historyComplete = !priorHistory;
-					throw error;
+				const level = options?.reasoning === undefined || !model.reasoning ? undefined : String(options.reasoning);
+				let result: TurnOutcome | undefined;
+				let session: LiveSession | undefined;
+				let run: TurnRun | undefined;
+				let wait: BackgroundWait | undefined;
+
+				const held = detached.get(sessionId);
+				if (held) {
+					// The turn this session's previous reply ended in goes on here.
+					detached.delete(sessionId);
+					({ session, run, wait } = held);
+					wait?.attach();
+					run.turn.setSink(writer);
+					run.turn.bindSignal(options?.signal);
+					held.buffer.replay(writer);
+					fresh = fresh.filter(block => {
+						const key = steeringKey(block);
+						return key === undefined || !held.steered.has(key);
+					});
+					if (fresh.length > 0 && session.turn === run.turn && run.turn.phase !== "cancelling") {
+						try {
+							run.turn.steer(fresh);
+							deps.manager.extendSegment(session, fresh, input.key);
+							fresh = [];
+						} catch {
+							// The turn is ending: the input starts the next turn below.
+						}
+					}
+					result = await drive(session, run, wait, config);
+					if (!result) return;
+					payload = result.payload;
+					writer.addUsage(result.usage, session.usage);
+				} else if (fresh.length === 0) {
+					// Only OMP's wake-up for jobs of a turn that already ended: nothing to send.
+					writer.finish(undefined);
+					return;
 				}
-				if (handoff?.type === "text") session.lastHandoff = handoff.text;
-				payload = result.payload;
-				writer.addUsage(result.usage, session.usage);
+
+				if (fresh.length > 0 && (!result || result.outcome === "completed")) {
+					// Before prepare: a re-run of an input that already ran tools must not open or restore anything.
+					deps.manager.assertNotDelivered(sessionId, input.key);
+					const prepared = await deps.manager.prepare(sessionId, cwd, input.payload, config);
+					session = prepared.session;
+					// Hand over what this Antigravity conversation has not seen: the branch from before it
+					// started (once), and what other models said since its last turn.
+					const messages = context.messages;
+					const priorHistory = !session.historyComplete;
+					const history = held
+						? []
+						: session.turns === 0
+							? messages.slice(0, input.start)
+							: [...(priorHistory ? historyBefore(messages, input.start, session.agySessionId) : []), ...unseenMessages(messages, input.since, input.start)];
+					const built = buildHandoff(history);
+					const handoff = built && built.type === "text" && built.text !== session.lastHandoff ? built : undefined;
+					const prompt = handoff ? [handoff, ...fresh] : fresh;
+					await deps.manager.select(session, { modelId: model.id, ...(level ? { level } : {}) });
+					// Recorded in this turn's payload, so a restored conversation does not get it again.
+					session.historyComplete = true;
+					try {
+						run = await deps.manager.startTurn(session, prompt, input.key, writer, asker, options?.signal, config);
+					} catch (error) {
+						session.historyComplete = !priorHistory;
+						throw error;
+					}
+					result = await drive(session, run, undefined, config);
+					if (!result) return;
+					if (handoff?.type === "text") session.lastHandoff = handoff.text;
+					payload = result.payload;
+					writer.addUsage(result.usage, session.usage);
+				}
+				if (!result || !session) throw new AgyError("protocol", "No Antigravity turn ran for this reply");
+
 				// Antigravity's questions are asked with OMP's dialog; the answer continues the reply.
 				for (let round = 1; result.outcome === "completed" && round <= MAX_QUESTION_ROUNDS; round++) {
 					const [open] = writer.openQuestions;

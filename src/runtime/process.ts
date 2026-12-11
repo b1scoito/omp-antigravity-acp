@@ -18,6 +18,7 @@ import {
 	type InitializeRequest,
 	type InitializeResponse,
 	type ListSessionsResponse,
+	type McpServer,
 	type PromptResponse,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
@@ -423,20 +424,30 @@ export class AgyRuntime {
 			});
 	}
 
-	async newSession(cwd: string, additionalDirectories?: string[]): Promise<SessionSetupResponse & { sessionId: string }> {
-		const params: Record<string, unknown> = { cwd, mcpServers: [] };
-		if (additionalDirectories?.length) params.additionalDirectories = additionalDirectories;
-		const setup = parseSessionSetup(await this.#request("session/new", params));
+	async newSession(cwd: string, mcpServers: readonly McpServer[] = []): Promise<SessionSetupResponse & { sessionId: string }> {
+		const setup = parseSessionSetup(await this.#request("session/new", { cwd, mcpServers }));
 		if (!setup.sessionId) throw new AgyError("protocol", "session/new returned no sessionId");
 		return { ...setup, sessionId: setup.sessionId };
 	}
 
-	async loadSession(sessionId: string, cwd: string): Promise<SessionSetupResponse> {
-		return parseSessionSetup(await this.#request("session/load", { sessionId, cwd, mcpServers: [] }, Math.max(this.launch.config.timeouts.requestMs, 120_000)));
+	async loadSession(sessionId: string, cwd: string, mcpServers: readonly McpServer[]): Promise<SessionSetupResponse> {
+		return parseSessionSetup(await this.#request("session/load", { sessionId, cwd, mcpServers }, Math.max(this.launch.config.timeouts.requestMs, 120_000)));
 	}
 
-	async resumeSession(sessionId: string, cwd: string): Promise<SessionSetupResponse> {
-		return parseSessionSetup(await this.#request("session/resume", { sessionId, cwd, mcpServers: [] }));
+	async resumeSession(sessionId: string, cwd: string, mcpServers: readonly McpServer[]): Promise<SessionSetupResponse> {
+		return parseSessionSetup(await this.#request("session/resume", { sessionId, cwd, mcpServers }));
+	}
+
+	/**
+	 * A new conversation holding `sessionId`'s history through the turn that produced `messageId`
+	 * (agy's per-turn fork: `_meta.jetbrains.air.fork.messageId`, agy ≥ 1.5.29).
+	 */
+	async forkSession(sessionId: string, cwd: string, mcpServers: readonly McpServer[], messageId: string): Promise<SessionSetupResponse & { sessionId: string }> {
+		const setup = parseSessionSetup(
+			await this.#request("session/fork", { sessionId, cwd, mcpServers, _meta: { jetbrains: { air: { fork: { messageId } } } } }, Math.max(this.launch.config.timeouts.requestMs, 120_000)),
+		);
+		if (!setup.sessionId) throw new AgyError("protocol", "session/fork returned no sessionId");
+		return { ...setup, sessionId: setup.sessionId };
 	}
 
 	async listSessions(cwd?: string): Promise<ListSessionsResponse> {

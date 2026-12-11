@@ -34,6 +34,11 @@ export interface AuthMethod {
 	type?: string;
 }
 
+/** ACP `McpServer`: stdio (no `type`) or Streamable HTTP. */
+export type McpServer =
+	| { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }
+	| { type: "http"; name: string; url: string; headers: Array<{ name: string; value: string }> };
+
 export interface AgentCapabilities {
 	loadSession?: boolean;
 	promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };

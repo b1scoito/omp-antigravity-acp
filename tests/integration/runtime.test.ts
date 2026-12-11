@@ -133,7 +133,7 @@ describe("turns", () => {
 		expect(sink.order).toEqual(["thinking:Planning.", "tool:start:pending", "tool:end:completed", "text:Done."]);
 		expect(sink.tools[1]?.output).toBe("hi");
 		expect(session.usage).toEqual({ used: 157, size: 1048576 });
-		expect(result.payload).toEqual({ type: "ompAntigravityAcp", v: 1, sessionId: session.agySessionId, cwd, digest: chainDigest(GENESIS_DIGEST, prompt), turns: 1 });
+		expect(result.payload).toEqual({ type: "ompAntigravityAcp", v: 1, sessionId: session.agySessionId, cwd, digest: chainDigest(GENESIS_DIGEST, prompt), turns: 1, messageId: "step-1" });
 		// The context window reported during a live turn is recorded for that model.
 		expect(h.roster.roster?.models[0]?.contextWindow).toBe(1048576);
 	});
@@ -307,17 +307,31 @@ describe("sessions", () => {
 		expect(restored.session.state.level).toBe("low");
 	});
 
-	test("a diverged branch or a vanished conversation starts a new session and says so", async () => {
-		const h = start();
+	test("a rewound branch forks the conversation after its own last turn; without a fork point or conversation it starts a new one", async () => {
+		const record = join(tempDir().path, "inbound.jsonl");
+		const servers = [{ name: "docs", command: "docs-mcp", args: ["--stdio"], env: [{ name: "TOKEN", value: "s3cret" }] }];
+		const h = harness({ recordPath: record }, undefined, { mcpServers: async () => servers });
+		open.push(h);
 		const cwd = tempDir().path;
 		const config = testConfig();
 		const first = await h.manager.prepare("omp-1", cwd, undefined, config);
 		const turn1 = await h.manager.runTurn(first.session, text("one"), "k1", new RecordingSink(), denyAll, undefined, config);
 		await h.manager.runTurn(first.session, text("two"), "k2", new RecordingSink(), denyAll, undefined, config);
-		// Rewinding to turn 1 in OMP: its payload no longer matches the conversation head.
+		// Rewinding to turn 1 in OMP: Antigravity branches after that turn, with the same MCP servers.
 		const rewound = await h.manager.prepare("omp-1", cwd, turn1.payload, config);
+		expect(rewound.session.origin).toBe("fork");
 		expect(rewound.session.agySessionId).not.toBe(first.session.agySessionId);
-		expect(rewound.reasons.join(" ")).toContain("no longer matches");
+		expect(rewound.session.digest).toBe(turn1.payload.digest);
+		const inbound = readFileSync(record, "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+		const fork = inbound.find(m => m.method === "session/fork");
+		expect(fork?.params).toMatchObject({ sessionId: first.session.agySessionId, cwd, mcpServers: servers, _meta: { jetbrains: { air: { fork: { messageId: "step-1" } } } } });
+		expect(inbound.find(m => m.method === "session/new")?.params).toMatchObject({ cwd, mcpServers: servers });
+
+		// A payload recorded before fork points existed: a new conversation, said so.
+		const { messageId: _, ...legacy } = turn1.payload;
+		const fresh = await h.manager.prepare("omp-1", cwd, legacy, config);
+		expect(fresh.session.origin).toBe("new");
+		expect(fresh.reasons.join(" ")).toContain("no fork point");
 
 		const ghost: AgyPayload = { type: "ompAntigravityAcp", v: 1, sessionId: "vanished", cwd, digest: "x", turns: 3 };
 		const missing = await h.manager.prepare("omp-2", cwd, ghost, config);
@@ -391,7 +405,7 @@ describe("sessions", () => {
 		expect((await h.manager.prepare("omp-1", cwd, undefined, config).catch(e => e)).kind).toBe("rpc");
 	});
 
-	test("a conversation held by another OMP session (fork/clone) is not shared", async () => {
+	test("a conversation held by another OMP session (fork/clone) is forked, not shared", async () => {
 		const h = start();
 		const cwd = tempDir().path;
 		const config = testConfig();
@@ -399,7 +413,8 @@ describe("sessions", () => {
 		const turn = await h.manager.runTurn(a.session, text("one"), "k1", new RecordingSink(), denyAll, undefined, config);
 		const b = await h.manager.prepare("omp-b", cwd, turn.payload, config);
 		expect(b.session.agySessionId).not.toBe(a.session.agySessionId);
-		expect(b.reasons.join(" ")).toContain("in use by another OMP session");
+		expect(b.session.origin).toBe("fork");
+		expect(b.reasons.join(" ")).toContain("another OMP session uses it");
 		// A still receives its own events.
 		const sink = new RecordingSink();
 		await h.manager.runTurn(a.session, text("two"), "k2", sink, denyAll, undefined, config);

@@ -12,7 +12,7 @@ import type { PromptUsage } from "../acp/types.ts";
 import type { ToolRendering } from "../config/schema.ts";
 import type { AgyPayload } from "../sessions/manager.ts";
 import type { ToolEvent, TurnSink } from "../sessions/turn.ts";
-import { type AskQuestion, askQuestionsOf, type RunningCommand, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
+import { type AskQuestion, askQuestionsOf, continuingToolResult, type RunningCommand, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
 
 /** The part of AssistantMessageEventStream this writer uses (keeps tests free of the host bundle). */
 export interface EventSink {
@@ -143,6 +143,14 @@ export class MessageWriter implements TurnSink {
 			this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
 			return;
 		}
+		// A call from an earlier reply of the same turn (it ran in the background): shown here when it ends.
+		if (!this.#shownTools.has(event.id)) {
+			const id = `${event.id}:end`;
+			if (this.#shownTools.has(id)) return;
+			this.tool({ ...event, id, phase: "start" });
+			this.tool({ ...event, id });
+			return;
+		}
 		const toolName = this.#pendingTools.get(event.id);
 		if (toolName === undefined) return;
 		this.#pendingTools.delete(event.id);
@@ -217,11 +225,14 @@ export class MessageWriter implements TurnSink {
 		} else if (block?.type === "thinking") this.#stream.push({ type: "thinking_end", contentIndex: open.index, content: block.thinking, partial: this.output });
 	}
 
-	/** Every shown call gets exactly one result, or OMP drops the pair when it rebuilds the session. */
-	#settleTools(): void {
+	/**
+	 * Every shown call gets exactly one result, or OMP drops the pair when it rebuilds the session.
+	 * `continues`: the turn goes on in the next reply, so calls still running say so instead of failing.
+	 */
+	#settleTools(continues?: string): void {
 		this.#releaseHeldText();
 		this.#close();
-		for (const [id, toolName] of this.#pendingTools) this.#deliver(unfinishedToolResult(id, toolName));
+		for (const [id, toolName] of this.#pendingTools) this.#deliver(continues ? continuingToolResult(id, toolName, continues) : unfinishedToolResult(id, toolName));
 		this.#commands.clear();
 		this.#pendingTools.clear();
 		this.#asks.clear();
@@ -242,9 +253,10 @@ export class MessageWriter implements TurnSink {
 		// Subscription usage through the official runtime: no per-token price is known, cost stays 0.
 	}
 
-	finish(payload: AgyPayload | undefined): void {
+	/** `continues`: the Antigravity turn goes on in the next reply (calls still running say this). */
+	finish(payload: AgyPayload | undefined, continues?: string): void {
 		if (this.#finished) return;
-		this.#settleTools();
+		this.#settleTools(continues);
 		this.#close();
 		this.#finished = true;
 		this.output.stopReason = "stop";

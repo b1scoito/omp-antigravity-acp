@@ -20,9 +20,10 @@ import { type DiagnosticSink, JsonlDiagnosticSink, NULL_SINK } from "./diagnosti
 import { RosterStore } from "./models/store.ts";
 import { registerCommands } from "./omp/commands.ts";
 import { PROVIDER_ID } from "./omp/ids.ts";
+import { ompMcpServers } from "./omp/mcp.ts";
 import { applyProviderIcon } from "./omp/icon.ts";
 import { agyLogin } from "./omp/login.ts";
-import { providerConfig, providerModels, type ProviderDeps } from "./omp/provider.ts";
+import { providerConfig, providerModels, type ProviderDeps, steerReply } from "./omp/provider.ts";
 import { buildChildEnv } from "./runtime/process.ts";
 import { probeAgyVersion, resolveAgyBinary } from "./runtime/binary.ts";
 import { type ExtensionState, sessionIdOf } from "./omp/state.ts";
@@ -67,6 +68,7 @@ function createState(pi: ExtensionAPI): ExtensionState {
 		contexts: new Map(),
 		cliModels: undefined,
 		startupDiscovery: undefined,
+		mcp: undefined,
 		loadConfig: configFor,
 		manager: new SessionManager({
 			clientVersion: PLUGIN_VERSION,
@@ -75,6 +77,13 @@ function createState(pi: ExtensionAPI): ExtensionState {
 			roster,
 			recordError: error => {
 				state.lastError = error;
+			},
+			mcpServers: async (cwd, config, runtime) => {
+				if (!config.forwardMcpServers) return [];
+				const { servers, skipped } = await ompMcpServers({ cwd, agentDir, http: runtime.initialize.agentCapabilities?.mcpCapabilities?.http === true });
+				state.mcp = { cwd, forwarded: servers.map(server => server.name), skipped };
+				if (skipped.length) diagnostics.event("mcp_servers_skipped", { cwd, skipped });
+				return servers;
 			},
 		}),
 	};
@@ -161,6 +170,17 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 	});
 	pi.on("turn_start", (_event, ctx) => {
 		track(ctx);
+	});
+
+	// A message typed while an Antigravity reply streams goes into the running turn at once (native
+	// steering) instead of waiting for the turn to end; OMP still records it as the user's message.
+	pi.on("input", (event, ctx) => {
+		if (ctx.model?.provider !== PROVIDER_ID || event.images?.length) return undefined;
+		const text = event.text.trim();
+		const id = sessionIdOf(ctx);
+		if (!id || !text || text.startsWith("/") || text.startsWith("!")) return undefined;
+		steerReply(state.manager, id, [{ type: "text", text }]);
+		return undefined;
 	});
 
 	pi.on("session_before_compact", (_event, ctx) => {

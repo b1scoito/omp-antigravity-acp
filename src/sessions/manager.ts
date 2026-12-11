@@ -6,8 +6,11 @@
  * - One live Antigravity session per OMP session. A session never crosses projects.
  * - Restoration uses the official `session/resume` (or `session/load`) with the session id recorded
  *   on the OMP transcript. A branch whose history no longer matches the Antigravity session's head
- *   starts a new session and says so; continuity is never simulated.
- * - One turn at a time per session; a cancelled turn that has not settled blocks the next one.
+ *   (a rewind, an edited message, a forked OMP session) forks the conversation after the turn the
+ *   branch ends with (`session/fork` at that turn's message id); without one it starts a new session.
+ * - One turn at a time per session; a cancelled turn that has not settled blocks the next one. A turn
+ *   may span several OMP messages (steering, background waits): each split advances the digest chain.
+ * - Every session gets the MCP servers OMP is configured with (`mcpServers` dep).
  */
 
 import { createHash } from "node:crypto";
@@ -15,6 +18,7 @@ import { join } from "node:path";
 import { AgyError, type AgyErrorRecord, asAgyError } from "../acp/errors.ts";
 import type {
 	ContentBlock,
+	McpServer,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
 	SessionConfigOption,
@@ -44,6 +48,8 @@ export interface AgyPayload {
 	turns: number;
 	/** The OMP branch history from before this conversation was handed over to it. */
 	history?: true;
+	/** agy message id (`step-N`) of the last turn: forking after it reproduces this conversation state. */
+	messageId?: string;
 }
 
 export function isAgyPayload(value: unknown): value is AgyPayload {
@@ -55,8 +61,21 @@ export function isAgyPayload(value: unknown): value is AgyPayload {
 		typeof value.cwd === "string" &&
 		typeof value.digest === "string" &&
 		typeof value.turns === "number" &&
-		(value.history === undefined || value.history === true)
+		(value.history === undefined || value.history === true) &&
+		(value.messageId === undefined || typeof value.messageId === "string")
 	);
+}
+
+/** Digest input for the part of a turn that continues in a new OMP message without new input. */
+const CONTINUED: ContentBlock[] = [{ type: "text", text: "\u0000continued" }];
+
+/** How a whole Antigravity turn ended, with the payload for the OMP message that shows its end. */
+export type TurnOutcome = TurnResult & { payload: AgyPayload };
+
+/** A turn running in a session: its handle, and the result once the whole Antigravity turn ends. */
+export interface TurnRun {
+	turn: ActiveTurn;
+	done: Promise<TurnOutcome>;
 }
 
 export const GENESIS_DIGEST = "genesis";
@@ -67,18 +86,22 @@ export function chainDigest(previous: string, prompt: readonly ContentBlock[]): 
 
 export type SessionPhase = "idle" | "configuring" | "running" | "closed";
 
+export type SessionOrigin = "new" | "resume" | "load" | "fork";
+
 export class LiveSession {
 	readonly ompSessionId: string;
 	readonly agySessionId: string;
 	readonly cwd: string;
 	readonly runtime: AgyRuntime;
-	readonly origin: "new" | "resume" | "load";
+	readonly origin: SessionOrigin;
 	state: ConfigState;
 	phase: SessionPhase = "idle";
 	usage: { used: number; size: number } | undefined;
 	title: string | undefined;
 	commands: Array<{ name: string; description?: string }> = [];
 	turn: ActiveTurn | undefined;
+	/** Input the running turn's current OMP message answers (not yet in `digest`). */
+	segment: ContentBlock[] = [];
 	unsettled: Promise<unknown> | undefined;
 	digest: string;
 	turns: number;
@@ -96,7 +119,7 @@ export class LiveSession {
 		agySessionId: string;
 		cwd: string;
 		runtime: AgyRuntime;
-		origin: LiveSession["origin"];
+		origin: SessionOrigin;
 		setup: SessionSetupResponse;
 		digest: string;
 		turns: number;
@@ -179,6 +202,8 @@ export interface ManagerDeps {
 	stateDir: string;
 	roster: RosterStore;
 	recordError(error: AgyErrorRecord): void;
+	/** MCP servers for Antigravity sessions in `cwd` (OMP's own MCP configuration); none when absent. */
+	mcpServers?(cwd: string, config: AgyConfig, runtime: AgyRuntime): Promise<McpServer[]>;
 	/** Test seam: run this argv instead of the resolved `agy acp`. */
 	commandOverride?: string[];
 }
@@ -400,6 +425,8 @@ export class SessionManager {
 	async #prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig): Promise<PrepareResult> {
 		const reasons: string[] = [];
 		const current = this.#sessions.get(ompSessionId);
+		/** The branch ends past (or beside) where the conversation is now: continue from its own turn. */
+		let diverged = false;
 		if (current) {
 			if (current.turn) throw new AgyError("busy", "An Antigravity turn is already running in this session");
 			const sameRuntime = current.runtime.state === "ready" && current.cwd === cwd;
@@ -408,19 +435,34 @@ export class SessionManager {
 				(payload ? payload.sessionId === current.agySessionId && payload.digest === current.digest : current.turns === 0);
 			if (sameRuntime && sameHead) return { session: current, reasons };
 			this.#drop(current);
-			if (sameRuntime && !sameHead) reasons.push("This branch no longer matches the running Antigravity conversation; starting a new Antigravity session (earlier turns are not carried over).");
+			if (sameRuntime && !sameHead) {
+				diverged = true;
+				reasons.push("This branch no longer matches the running Antigravity conversation.");
+			}
 		}
 		const runtime = await this.acquire(cwd, config);
 		const caps = runtime.initialize.agentCapabilities;
+		const mcpServers = await this.#mcpServers(cwd, config, runtime);
 
 		if (payload && config.restoreSessions) {
 			const head = this.#heads[payload.sessionId];
 			if (payload.cwd !== cwd) {
 				reasons.push(`The previous Antigravity conversation belongs to ${payload.cwd}; starting a new one for ${cwd}.`);
-			} else if (this.#holder(payload.sessionId, ompSessionId)) {
-				reasons.push("The Antigravity conversation of this branch is in use by another OMP session (fork or clone); starting a new Antigravity session (earlier turns are not carried over).");
-			} else if (head && head.digest !== payload.digest) {
-				reasons.push("This branch diverged from the recorded Antigravity conversation; starting a new Antigravity session (earlier turns are not carried over).");
+			} else if (diverged || this.#holder(payload.sessionId, ompSessionId) || (head && head.digest !== payload.digest)) {
+				// Rewound, edited or forked in OMP: Antigravity forks its conversation after the same turn.
+				if (!diverged) reasons.push("This branch diverged from the Antigravity conversation, or another OMP session uses it.");
+				if (payload.messageId && caps?.sessionCapabilities?.fork) {
+					try {
+						const forked = await this.#open(ompSessionId, cwd, runtime, "fork", payload, mcpServers);
+						await this.#configureOrDrop(forked, this.#modeOverrides.get(ompSessionId) ?? config.mode);
+						this.#deps.diagnostics.event("session_forked", { ompSessionId, from: payload.sessionId, to: forked.agySessionId, reasons });
+						return { session: forked, reasons };
+					} catch (error) {
+						reasons.push(`Could not fork Antigravity conversation ${payload.sessionId.slice(0, 8)} (${asAgyError(error).message}); starting a new session.`);
+					}
+				} else {
+					reasons.push("The branch's last Antigravity turn has no fork point; starting a new session.");
+				}
 			} else {
 				const resume = caps?.sessionCapabilities?.resume ? "resume" : caps?.loadSession ? "load" : undefined;
 				if (!resume) {
@@ -428,7 +470,7 @@ export class SessionManager {
 				} else {
 					let restored: LiveSession | undefined;
 					try {
-						restored = await this.#open(ompSessionId, cwd, runtime, resume, payload);
+						restored = await this.#open(ompSessionId, cwd, runtime, resume, payload, mcpServers);
 					} catch (error) {
 						reasons.push(`Could not restore Antigravity conversation ${payload.sessionId.slice(0, 8)} (${asAgyError(error).message}); starting a new session.`);
 					}
@@ -441,7 +483,7 @@ export class SessionManager {
 		} else if (payload && !config.restoreSessions) {
 			reasons.push("Session restoration is disabled (restoreSessions: false); starting a new Antigravity session.");
 		}
-		const session = await this.#open(ompSessionId, cwd, runtime, "new", undefined);
+		const session = await this.#open(ompSessionId, cwd, runtime, "new", undefined, mcpServers);
 		await this.#configureOrDrop(session, this.#modeOverrides.get(ompSessionId) ?? config.mode);
 		if (reasons.length) this.#deps.diagnostics.event("session_replaced", { ompSessionId, reasons });
 		return { session, reasons };
@@ -473,14 +515,21 @@ export class SessionManager {
 		if (!how) throw new AgyError("protocol", "This Antigravity runtime supports neither session/resume nor session/load");
 		if (this.#holder(agySessionId, ompSessionId)) throw new AgyError("busy", `Antigravity conversation ${agySessionId} is attached to another OMP session`);
 		if (current) this.#drop(current);
-		const session = await this.#open(ompSessionId, cwd, runtime, how, {
-			type: "ompAntigravityAcp",
-			v: 1,
-			sessionId: agySessionId,
+		const session = await this.#open(
+			ompSessionId,
 			cwd,
-			digest: GENESIS_DIGEST,
-			turns: 0,
-		});
+			runtime,
+			how,
+			{
+				type: "ompAntigravityAcp",
+				v: 1,
+				sessionId: agySessionId,
+				cwd,
+				digest: GENESIS_DIGEST,
+				turns: 0,
+			},
+			await this.#mcpServers(cwd, config, runtime),
+		);
 		session.attached = true;
 		await this.#configureOrDrop(session, this.#modeOverrides.get(ompSessionId) ?? config.mode);
 		return session;
@@ -493,18 +542,30 @@ export class SessionManager {
 		if (session) await this.#applyMode(session, mode);
 	}
 
-	async #open(ompSessionId: string, cwd: string, runtime: AgyRuntime, origin: LiveSession["origin"], payload: AgyPayload | undefined): Promise<LiveSession> {
+	async #open(
+		ompSessionId: string,
+		cwd: string,
+		runtime: AgyRuntime,
+		origin: SessionOrigin,
+		payload: AgyPayload | undefined,
+		mcpServers: readonly McpServer[],
+	): Promise<LiveSession> {
 		let setup: SessionSetupResponse;
 		let agySessionId: string;
 		if (origin === "new") {
-			const created = await runtime.newSession(cwd);
+			const created = await runtime.newSession(cwd, mcpServers);
 			setup = created;
 			agySessionId = created.sessionId;
+		} else if (origin === "fork") {
+			if (!payload?.messageId) throw new Error("fork without a message id");
+			const forked = await runtime.forkSession(payload.sessionId, cwd, mcpServers, payload.messageId);
+			setup = forked;
+			agySessionId = forked.sessionId;
 		} else {
 			if (!payload) throw new Error("restore without payload");
 			agySessionId = payload.sessionId;
 			// session/load replays history as notifications; nothing is attached yet, so it is dropped.
-			setup = origin === "resume" ? await runtime.resumeSession(agySessionId, cwd) : await runtime.loadSession(agySessionId, cwd);
+			setup = origin === "resume" ? await runtime.resumeSession(agySessionId, cwd, mcpServers) : await runtime.loadSession(agySessionId, cwd, mcpServers);
 		}
 		if (setup.configOptions) this.#deps.roster.merge(setup.configOptions);
 		const session = new LiveSession({
@@ -541,7 +602,7 @@ export class SessionManager {
 		}
 	}
 
-	/** Run one turn. The caller has already selected the model. */
+	/** Run one turn to its end. The caller has already selected the model. */
 	async runTurn(
 		session: LiveSession,
 		prompt: ContentBlock[],
@@ -550,7 +611,56 @@ export class SessionManager {
 		ask: PermissionAsker,
 		signal: AbortSignal | undefined,
 		config: AgyConfig,
-	): Promise<TurnResult & { payload: AgyPayload }> {
+	): Promise<TurnOutcome> {
+		return (await this.startTurn(session, prompt, inputKey, sink, ask, signal, config)).done;
+	}
+
+	/**
+	 * End the current OMP message of `session`'s running turn here: the digest takes the input it
+	 * answered, and the rest of the turn answers `next` (steering sent into the turn) or continues
+	 * without new input. Returns the payload for the message that ends.
+	 */
+	splitTurn(session: LiveSession, next: ContentBlock[] | undefined, inputKey?: string): AgyPayload {
+		const turn = session.turn;
+		if (!turn) throw new AgyError("busy", "No running Antigravity turn to continue");
+		session.digest = chainDigest(session.digest, session.segment);
+		session.turns += 1;
+		session.segment = next ?? CONTINUED;
+		if (inputKey) this.#markDelivered(session.ompSessionId, inputKey, true);
+		this.#recordHead(session);
+		// Steering starts a new agy turn, so the part before it is a fork point; a background wait is not.
+		return this.#payload(session, next ? turn.lastMessageId : undefined);
+	}
+
+	/** Input sent into the running turn after it moved to a new OMP message (it answers both). */
+	extendSegment(session: LiveSession, blocks: ContentBlock[], inputKey: string): void {
+		session.segment = session.segment === CONTINUED ? blocks : [...session.segment, ...blocks];
+		this.#markDelivered(session.ompSessionId, inputKey, true);
+	}
+
+	#payload(session: LiveSession, messageId: string | undefined): AgyPayload {
+		return {
+			type: "ompAntigravityAcp",
+			v: 1,
+			sessionId: session.agySessionId,
+			cwd: session.cwd,
+			digest: session.digest,
+			turns: session.turns,
+			...(session.historyComplete ? { history: true } : {}),
+			...(messageId ? { messageId } : {}),
+		};
+	}
+
+	/** Start one turn; `done` settles when the whole Antigravity turn ends (it may span OMP messages). */
+	async startTurn(
+		session: LiveSession,
+		prompt: ContentBlock[],
+		inputKey: string,
+		sink: TurnSink,
+		ask: PermissionAsker,
+		signal: AbortSignal | undefined,
+		config: AgyConfig,
+	): Promise<TurnRun> {
 		if (session.turn) throw new AgyError("busy", "An Antigravity turn is already running in this session");
 		this.assertNotDelivered(session.ompSessionId, inputKey);
 		if (session.unsettled) {
@@ -564,46 +674,40 @@ export class SessionManager {
 		}
 		const turn = new ActiveTurn(session.runtime, session.agySessionId, sink, config.timeouts, ask);
 		session.turn = turn;
+		session.segment = prompt;
 		session.phase = "running";
 		// Conservatively marked as side-effecting while the turn runs; settled from the result below.
 		this.#markDelivered(session.ompSessionId, inputKey, true);
 		session.runtime.touch();
-		try {
-			const result = await turn.run(prompt, signal);
-			const keys = this.#delivered.get(session.ompSessionId);
-			keys?.set(inputKey, result.sawTools);
-			// A cancelled turn does not change the conversation's identity: OMP drops an interrupted turn
-			// without output from its branch, so the next turn must still match this session.
-			if (result.outcome !== "cancelled") {
-				session.digest = chainDigest(session.digest, prompt);
-				session.turns += 1;
+		const done = (async () => {
+			try {
+				const result = await turn.run(prompt, signal);
+				// A turn that ran no tools may be sent again; split turns stay marked (steering went in).
+				if (session.segment === prompt) this.#delivered.get(session.ompSessionId)?.set(inputKey, result.sawTools);
+				// A cancelled turn does not change the conversation's identity: OMP drops an interrupted turn
+				// without output from its branch, so the next turn must still match this session.
+				if (result.outcome !== "cancelled") {
+					session.digest = chainDigest(session.digest, session.segment);
+					session.turns += 1;
+				}
+				if (result.unsettled) {
+					session.unsettled = result.unsettled;
+					void result.unsettled.then(() => {
+						if (session.unsettled === result.unsettled) session.unsettled = undefined;
+					});
+				}
+				this.#recordHead(session);
+				if (result.error && result.error.kind !== "cancelled") this.#deps.recordError(result.error.toRecord());
+				return { ...result, payload: this.#payload(session, result.outcome === "completed" ? turn.lastMessageId : undefined) };
+			} finally {
+				session.turn = undefined;
+				session.segment = [];
+				session.attached = false;
+				session.phase = session.runtime.state === "closed" ? "closed" : "idle";
+				session.runtime.touch();
 			}
-			if (result.unsettled) {
-				session.unsettled = result.unsettled;
-				void result.unsettled.then(() => {
-					if (session.unsettled === result.unsettled) session.unsettled = undefined;
-				});
-			}
-			this.#recordHead(session);
-			if (result.error && result.error.kind !== "cancelled") this.#deps.recordError(result.error.toRecord());
-			return {
-				...result,
-				payload: {
-					type: "ompAntigravityAcp",
-					v: 1,
-					sessionId: session.agySessionId,
-					cwd: session.cwd,
-					digest: session.digest,
-					turns: session.turns,
-					...(session.historyComplete ? { history: true } : {}),
-				},
-			};
-		} finally {
-			session.turn = undefined;
-			session.attached = false;
-			session.phase = session.runtime.state === "closed" ? "closed" : "idle";
-			session.runtime.touch();
-		}
+		})();
+		return { turn, done };
 	}
 
 	#recordHead(session: LiveSession): void {
@@ -618,6 +722,10 @@ export class SessionManager {
 		} catch {
 			// Losing the head record only weakens divergence detection; the turn itself succeeded.
 		}
+	}
+
+	async #mcpServers(cwd: string, config: AgyConfig, runtime: AgyRuntime): Promise<McpServer[]> {
+		return (await this.#deps.mcpServers?.(cwd, config, runtime)) ?? [];
 	}
 
 	#drop(session: LiveSession): void {

@@ -39,10 +39,41 @@ const STEERING_ENVELOPE = /^\s*<system-notice>\s*User interjection during work:[
 /** OMP's compaction summary as it reaches providers: a fixed preamble around `<summary>`. */
 const COMPACTION_SUMMARY = /<summary>\n?([\s\S]*?)\n?<\/summary>/;
 
+/**
+ * OMP's notice that background jobs completed. For Antigravity's own work shown as OMP jobs it only
+ * wakes OMP: Antigravity already has the result.
+ */
+const JOB_NOTICE = /^\s*<system-notice>\s*(?:Background job \S+(?: \([^)]*\))? has completed\.|\d+ background jobs have completed\.)/;
+
+export function isJobNotice(block: ContentBlock): boolean {
+	return block.type === "text" && JOB_NOTICE.test(block.text);
+}
+
 function userText(text: string): string | undefined {
 	if (DATE_CWD_REMINDER.test(text)) return undefined;
 	const stripped = text.replace(STEERING_ENVELOPE, "");
 	return stripped.length > 0 ? stripped : undefined;
+}
+
+/** What a user message says to Antigravity (OMP harness reminders and envelopes removed). */
+export function userBlocks(message: Extract<Message, { role: "user" }>, imagesSupported: boolean): ContentBlock[] {
+	if (typeof message.content === "string") {
+		const text = userText(message.content);
+		return text ? [{ type: "text", text }] : [];
+	}
+	const blocks: ContentBlock[] = [];
+	for (const part of message.content) {
+		if (part.type === "text") {
+			const text = userText(part.text);
+			if (text) blocks.push({ type: "text", text });
+		} else if (part.type === "image") {
+			if (!imagesSupported) {
+				throw new AgyError("protocol", "This Antigravity runtime does not accept images in prompts (promptCapabilities.image is false)");
+			}
+			blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+		}
+	}
+	return blocks;
 }
 
 export function extractInput(context: Context, imagesSupported: boolean): TurnInput {
@@ -67,23 +98,7 @@ export function extractInput(context: Context, imagesSupported: boolean): TurnIn
 			if (text.trim()) blocks.push({ type: "text", text });
 			continue;
 		}
-		if (message.role !== "user") continue;
-		if (typeof message.content === "string") {
-			const text = userText(message.content);
-			if (text) blocks.push({ type: "text", text });
-			continue;
-		}
-		for (const part of message.content) {
-			if (part.type === "text") {
-				const text = userText(part.text);
-				if (text) blocks.push({ type: "text", text });
-			} else if (part.type === "image") {
-				if (!imagesSupported) {
-					throw new AgyError("protocol", "This Antigravity runtime does not accept images in prompts (promptCapabilities.image is false)");
-				}
-				blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-			}
-		}
+		if (message.role === "user") blocks.push(...userBlocks(message, imagesSupported));
 	}
 
 	let payload: AgyPayload | undefined;

@@ -80,6 +80,16 @@ function redactUpdate(update: Record<string, unknown>, allow: ReadonlySet<Diagno
 	}
 }
 
+function redactMcpServer(server: unknown): unknown {
+	if (!isRecord(server)) return server;
+	const out = { ...server };
+	for (const key of ["env", "headers"] as const) {
+		const entries = out[key];
+		if (Array.isArray(entries)) out[key] = entries.map(entry => (isRecord(entry) ? { name: entry.name, value: marker("secret", entry.value) } : entry));
+	}
+	return out;
+}
+
 /**
  * Redact one JSON-RPC payload (params or result) for the protocol log. `method` is the request method
  * for requests, notifications and correlated responses.
@@ -96,6 +106,13 @@ export function redactPayload(method: string | undefined, payload: unknown, allo
 			break;
 		case "session/request_permission":
 			if (isRecord(out.toolCall)) out = { ...out, toolCall: redactToolCall(out.toolCall, allow) };
+			break;
+		case "session/new":
+		case "session/load":
+		case "session/resume":
+		case "session/fork":
+			// Server env and headers carry the user's tokens whatever they look like: never logged.
+			if (Array.isArray(out.mcpServers)) out = { ...out, mcpServers: out.mcpServers.map(redactMcpServer) };
 			break;
 		case "session/list":
 			if (Array.isArray(out.sessions) && !allow.has("content")) {

@@ -115,6 +115,17 @@ These calls run inside Antigravity. OMP displays them and never runs them itself
   messages answered by another model), that part is sent once with the next message.
 - A message whose turn already ran tools is not sent again automatically.
 - OMP compaction is skipped for these models. Antigravity manages its own context.
+- Rewinding, editing or forking the OMP branch forks the Antigravity conversation after the same
+  turn (Antigravity's own per-turn fork), so it continues from exactly what the branch shows.
+- A message you type while Antigravity works goes into the running turn at once (Antigravity's
+  steering): the reply ends there, your message follows it, and the next reply continues the turn.
+- When Antigravity only waits on its own background work (long commands, CI watchers, subagents),
+  the reply ends after `timeouts.backgroundAfterMs` (30 s) and that work shows as OMP background
+  jobs. The composer is free meanwhile; when a job finishes, the next reply continues the turn.
+- Antigravity gets the MCP servers of OMP's own MCP configuration (`.omp/mcp.json`, your profile's
+  `mcp.json`, root `mcp.json`), with OMP's enable/disable lists and `${VAR}` / `!command` values.
+  Servers that use OMP-managed sign-in, `sse`, or a `cwd` are not forwarded (`/antigravity doctor`
+  lists them).
 
 ## Configuration
 
@@ -124,15 +135,14 @@ in `.omp/antigravity-acp.json`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.m
 
 ## Limitations
 
-- OMP's own tools, rules and system prompt do not apply to Antigravity turns.
-- A message typed while a turn runs is queued by OMP. Use `/antigravity steer` to steer the running
-  turn instead.
+- OMP's built-in tools, rules and system prompt do not apply to Antigravity turns (its MCP servers
+  do).
 - Antigravity does not send search or workflow results to the editor, so those cards show no result
   text.
 - Live tool output relies on an OMP host interface for provider-run tools. Without it, output shows
   after the session is reloaded.
-- Rewinding an OMP branch starts a new Antigravity conversation; Antigravity conversations cannot
-  be rewound.
+- Replies recorded before version 0.2 have no fork point: rewinding to them starts a new
+  Antigravity conversation with the branch handed over.
 - Which models are available is decided by Google per account.
 
 Tested with OMP 19.5.1 and Antigravity CLI 1.5.29 on macOS arm64. The offline test suite runs on

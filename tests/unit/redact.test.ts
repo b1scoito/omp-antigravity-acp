@@ -42,6 +42,23 @@ describe("redaction", () => {
 		expect(JSON.stringify(allowed)).toContain("visible");
 	});
 
+	test("MCP server env and header values are never logged, whatever they look like and whatever is enabled", () => {
+		const params = {
+			cwd: "/p",
+			mcpServers: [
+				{ name: "db", command: "db-mcp", args: [], env: [{ name: "DB_PASS", value: "hunter2" }] },
+				{ type: "http", name: "api", url: "https://x", headers: [{ name: "X-Key", value: "plainvalue" }] },
+			],
+		};
+		for (const method of ["session/new", "session/resume", "session/load", "session/fork"]) {
+			const logged = JSON.stringify(redactPayload(method, params, new Set(["protocol", "content", "tools", "stderr"])));
+			expect(logged).not.toContain("hunter2");
+			expect(logged).not.toContain("plainvalue");
+			expect(logged).toContain("DB_PASS");
+			expect(logged).toContain("db-mcp");
+		}
+	});
+
 	test("JSONL sink writes 0600 files and never logs secrets", () => {
 		const dir = tempDir();
 		try {

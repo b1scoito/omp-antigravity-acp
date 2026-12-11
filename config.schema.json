@@ -59,6 +59,11 @@
       "type": "boolean",
       "default": true
     },
+    "forwardMcpServers": {
+      "description": "Give Antigravity sessions the MCP servers of OMP's own MCP configuration (.omp/mcp.json, the profile's mcp.json, root mcp.json). A project config may only disable it.",
+      "type": "boolean",
+      "default": true
+    },
     "timeouts": {
       "type": "object",
       "additionalProperties": false,
@@ -101,6 +106,12 @@
         },
         "quietNoticeMs": {
           "description": "Silence after which the status line says the runtime is quiet but alive. 0 = never.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30000
+        },
+        "backgroundAfterMs": {
+          "description": "Silence while Antigravity waits on its own running work after which the reply ends and that work shows as OMP background jobs; the next reply continues the turn. 0 = keep the reply open.",
           "type": "number",
           "minimum": 0,
           "default": 30000

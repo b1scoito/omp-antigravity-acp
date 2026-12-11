@@ -22,6 +22,8 @@ export interface ExtensionState {
 	cliModels: { at: string; models: CliModel[]; error?: string } | undefined;
 	/** Background discovery started at OMP startup (once per process). */
 	startupDiscovery: Promise<void> | undefined;
+	/** OMP MCP servers given to the latest Antigravity session, and those that could not be. */
+	mcp: { cwd: string; forwarded: string[]; skipped: Array<{ name: string; reason: string }> } | undefined;
 	loadConfig(cwd: string): LoadedConfig;
 }
 

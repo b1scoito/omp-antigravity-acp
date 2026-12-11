@@ -66,6 +66,12 @@ export interface TurnSink {
 
 export type PermissionAsker = (request: RequestPermissionRequest, signal: AbortSignal) => Promise<RequestPermissionResponse>;
 
+/** What a running turn did, for observers that outlive the OMP message it streams into. */
+export type TurnActivity =
+	| { kind: "output" }
+	| { kind: "tool-start"; id: string; title: string }
+	| { kind: "tool-end"; id: string; title: string; status: ToolCallStatus; output: string };
+
 export type TurnPhase = "starting" | "generating" | "tool-running" | "awaiting-permission" | "cancelling" | "finished";
 
 export interface TurnResult {
@@ -109,7 +115,10 @@ const PROGRESS_UPDATES: Record<string, true> = {
 export class ActiveTurn {
 	readonly #runtime: AgyRuntime;
 	readonly #sessionId: string;
-	readonly #sink: TurnSink;
+	#sink: TurnSink;
+	readonly #observers = new Set<(activity: TurnActivity) => void>();
+	#unbindSignal: (() => void) | undefined;
+	#lastMessageId: string | undefined;
 	readonly #timeouts: Timeouts;
 	readonly #ask: PermissionAsker;
 	#phase: TurnPhase = "starting";
@@ -150,6 +159,46 @@ export class ActiveTurn {
 	get lastEventAt(): number {
 		return this.#lastEventAt;
 	}
+	/** Silence since the last update (since the prompt before the first one). */
+	get quietMs(): number {
+		return Date.now() - (this.#sawEvent ? this.#lastEventAt : this.#startedAt);
+	}
+	/** agy's newest message id in this turn (`step-N`): the turn's fork point. */
+	get lastMessageId(): string | undefined {
+		return this.#lastMessageId;
+	}
+	/** Antigravity's tool calls that started and have not ended. */
+	get runningTools(): Array<{ id: string; title: string }> {
+		return [...this.#tools].filter(([, tool]) => tool.started && !tool.ended).map(([id, tool]) => ({ id, title: tool.title }));
+	}
+
+	/** Where the turn's output goes from now on (the OMP message it continues in, or a buffer between messages). */
+	setSink(sink: TurnSink): void {
+		this.#sink = sink;
+	}
+
+	observe(listener: (activity: TurnActivity) => void): () => void {
+		this.#observers.add(listener);
+		return () => this.#observers.delete(listener);
+	}
+
+	#emit(activity: TurnActivity): void {
+		for (const listener of this.#observers) listener(activity);
+	}
+
+	/** Esc of the OMP message the turn currently streams into cancels it; undefined: none. */
+	bindSignal(signal: AbortSignal | undefined): void {
+		this.#unbindSignal?.();
+		this.#unbindSignal = undefined;
+		if (!signal) return;
+		const onAbort = () => void this.cancel(new AgyError("cancelled", "Cancelled by the user"));
+		if (signal.aborted) {
+			onAbort();
+			return;
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+		this.#unbindSignal = () => signal.removeEventListener("abort", onAbort);
+	}
 
 	run(prompt: ContentBlock[], signal: AbortSignal | undefined): Promise<TurnResult> {
 		if (this.#done) throw new Error("ActiveTurn.run called twice");
@@ -159,8 +208,7 @@ export class ActiveTurn {
 			this.#finish({ outcome: "cancelled", error: new AgyError("cancelled", "Cancelled before the prompt was sent"), finalText: "", sawEvent: false });
 			return done.promise;
 		}
-		const onAbort = () => void this.cancel(new AgyError("cancelled", "Cancelled by the user"));
-		signal?.addEventListener("abort", onAbort, { once: true });
+		this.bindSignal(signal);
 		this.#unsubscribeExit = this.#runtime.onExit(error => {
 			this.#finish({ outcome: "failed", error, finalText: this.#finalText, sawEvent: this.#sawEvent });
 		});
@@ -168,9 +216,7 @@ export class ActiveTurn {
 		this.#ticker.unref?.();
 		this.#phase = "generating";
 		this.#send(prompt);
-		return done.promise.finally(() => {
-			signal?.removeEventListener("abort", onAbort);
-		});
+		return done.promise.finally(() => this.bindSignal(undefined));
 	}
 
 	/** Send another prompt into the running turn (Antigravity's native steering). */
@@ -229,7 +275,7 @@ export class ActiveTurn {
 	 * commands, CI watchers, builds), or background work it launched in this turn (subagents,
 	 * workflows, timers). Undefined when it is waiting on nothing visible.
 	 */
-	#waitingOn(): string | undefined {
+	waitingOn(): string | undefined {
 		const running = [...this.#tools.values()].filter(tool => tool.started && !tool.ended);
 		if (running.length === 1 && running[0]) return `Waiting on ${running[0].title}`;
 		if (running.length > 1) return `Waiting on ${running.length} jobs`;
@@ -293,6 +339,7 @@ export class ActiveTurn {
 			case "agent_message_chunk": {
 				if (update.content.type !== "text") return;
 				const messageId = update.messageId ?? undefined;
+				if (messageId) this.#lastMessageId = messageId;
 				if (messageId !== this.#finalMessageId) {
 					this.#finalMessageId = messageId;
 					this.#finalText = "";
@@ -302,10 +349,14 @@ export class ActiveTurn {
 				if (retry) this.#sink.status(`Antigravity is retrying an upstream error (attempt ${retry[1]})`);
 				if (this.#phase === "tool-running") this.#phase = "generating";
 				this.#sink.text(update.content.text, messageId);
+				this.#emit({ kind: "output" });
 				return;
 			}
 			case "agent_thought_chunk":
-				if (update.content.type === "text") this.#sink.thinking(update.content.text, update.messageId ?? undefined);
+				if (update.content.type !== "text") return;
+				if (update.messageId) this.#lastMessageId = update.messageId;
+				this.#sink.thinking(update.content.text, update.messageId ?? undefined);
+				this.#emit({ kind: "output" });
 				return;
 			case "tool_call":
 			case "tool_call_update":
@@ -343,6 +394,7 @@ export class ActiveTurn {
 			state.started = true;
 			this.#sawTools = true;
 			this.#sink.tool({ ...base, phase: "start", status: state.status });
+			this.#emit({ kind: "tool-start", id: update.toolCallId, title: state.title });
 		}
 		if (state.status === "in_progress" || state.status === "pending") {
 			if (this.#phase === "generating") this.#phase = "tool-running";
@@ -364,6 +416,7 @@ export class ActiveTurn {
 				...(diffs.length ? { diffs } : {}),
 				...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
 			});
+			this.#emit({ kind: "tool-end", id: update.toolCallId, title: state.title, status: state.status, output: texts.join("\n") });
 		}
 	}
 
@@ -414,7 +467,7 @@ export class ActiveTurn {
 		} else {
 			const quiet = now - this.#lastEventAt;
 			// Silence while Antigravity waits on its own running work is not inactivity.
-			if (t.inactivityMs > 0 && quiet > t.inactivityMs && !this.#waitingOn()) {
+			if (t.inactivityMs > 0 && quiet > t.inactivityMs && !this.waitingOn()) {
 				void this.cancel(
 					new AgyError(
 						"inactivity-timeout",
@@ -427,7 +480,7 @@ export class ActiveTurn {
 		const since = this.#sawEvent ? now - this.#lastEventAt : elapsed;
 		if (t.quietNoticeMs > 0 && since > t.quietNoticeMs) {
 			this.#quietNoticeShown = true;
-			const waiting = this.#waitingOn();
+			const waiting = this.waitingOn();
 			const alive = this.#runtime.state !== "closed";
 			this.#sink.status(
 				waiting

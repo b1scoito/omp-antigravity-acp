@@ -25,6 +25,7 @@ A project file comes from whatever repository is checked out, so it cannot set `
 | `toolRendering` | `"native"` | Antigravity's tool calls as OMP tool cards (marked as already executed, never run by OMP), or `hidden`. |
 | `restoreSessions` | `true` | Continue the Antigravity conversation after OMP restarts. |
 | `discoverOnStartup` | `true` | Discover models in the background at startup when none are cached or the installed `agy` version changed. |
+| `forwardMcpServers` | `true` | Give Antigravity sessions the MCP servers of OMP's own MCP configuration (`.omp/mcp.json`, `.omp/.mcp.json`, the profile's `mcp.json` / `.mcp.json`, root `mcp.json` / `.mcp.json`; `disabledServers`, `enabledServers`, `enabled`, `platforms`, `${VAR}` and `!command` values as in OMP). Servers using OMP-managed OAuth, `sse`, or `cwd` are skipped. A project config may only disable it. |
 | `timeouts.startupMs` | 60 000 | Spawn + `initialize`. |
 | `timeouts.requestMs` | 30 000 | Each non-prompt request. |
 | `timeouts.firstEventMs` | 0 (off) | First output after a prompt. |
@@ -32,6 +33,7 @@ A project file comes from whatever repository is checked out, so it cannot set `
 | `timeouts.turnMs` | 0 (off) | Whole turn. |
 | `timeouts.cancelGraceMs` | 10 000 | Wait for `stopReason: "cancelled"` after `session/cancel`. |
 | `timeouts.quietNoticeMs` | 30 000 | Silence after which OMP's working indicator says the runtime is quiet but alive. |
+| `timeouts.backgroundAfterMs` | 30 000 | Silence while Antigravity waits on its own running work after which the reply ends and that work shows as OMP background jobs (the next reply continues the turn; cancelling such a job cancels the turn). 0 = keep the reply open. |
 | `maxProcesses` | 4 | Concurrent `agy acp` processes (one per project). An idle one is stopped to make room. |
 | `idleShutdownMs` | 600 000 | Stop a runtime with no running turn after this long. Its sessions are restored on next use. |
 | `maxFrameBytes` | 32 MiB | Largest accepted JSON-RPC frame. |

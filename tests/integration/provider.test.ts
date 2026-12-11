@@ -1,0 +1,205 @@
+/**
+ * OMP replies end-to-end against the mock ACP agent: one Antigravity turn continued across replies
+ * (background waits shown as OMP jobs, OMP live steering).
+ */
+
+import { afterEach, describe, expect, test } from "bun:test";
+import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Context, LiveSteering, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { AgyConfig } from "../../src/config/schema.ts";
+import { createStreamSimple, steerReply } from "../../src/omp/provider.ts";
+import { isAgyPayload } from "../../src/sessions/manager.ts";
+import { type Harness, harness, tempDir, testConfig } from "../helpers.ts";
+
+const open: Harness[] = [];
+afterEach(async () => {
+	for (const h of open.splice(0)) await h.cleanup();
+});
+
+const MARKER = Symbol("executed");
+const MODEL = { id: "gemini-4-neon", name: "Gemini 4 Neon", provider: "agy", api: "omp-antigravity-acp", reasoning: false } as unknown as Model<Api>;
+const chunk = (text: string, messageId: string) => ({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId } });
+const endTurn = { respond: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } };
+
+interface Job {
+	id: string;
+	label: string;
+	result: Promise<string>;
+	cancelled: boolean;
+}
+
+interface Reply {
+	message: AssistantMessage;
+	results: ToolResultMessage[];
+}
+
+type Setup = { h: Harness; cwd: string; jobs: Job[]; record: string; ctx: ExtensionContext; config: AgyConfig; sink: { push(event: AssistantMessageEvent): void } };
+
+async function setup(prompts: Record<string, unknown[]>, timeouts: Partial<AgyConfig["timeouts"]> = {}): Promise<Setup> {
+	const record = join(tempDir().path, "inbound.jsonl");
+	const h = harness({ recordPath: record, prompts });
+	open.push(h);
+	const cwd = tempDir().path;
+	const config = testConfig({}, timeouts);
+	await h.manager.refreshRoster(cwd, config);
+	const jobs: Job[] = [];
+	const ctx = {
+		cwd,
+		ui: { setWorkingMessage() {}, notify() {} },
+		startAsyncJob(label: string, run: (job: { jobId: string; signal: AbortSignal; isShutdown(): boolean; reportProgress(): Promise<void> }) => Promise<string>) {
+			const id = `job-${jobs.length + 1}`;
+			const abort = new AbortController();
+			const job: Job = { id, label, result: run({ jobId: id, signal: abort.signal, isShutdown: () => false, reportProgress: async () => {} }), cancelled: false };
+			(job as Job & { abort: AbortController }).abort = abort;
+			jobs.push(job);
+			return id;
+		},
+		cancelAsyncJob(id: string) {
+			const job = jobs.find(j => j.id === id) as (Job & { abort: AbortController }) | undefined;
+			if (!job) return false;
+			job.cancelled = true;
+			job.abort.abort();
+			return true;
+		},
+	} as unknown as ExtensionContext;
+	return { h, cwd, jobs, record, ctx, config, sink: { push() {} } };
+}
+
+/** Runs streamSimple with a recording stream and resolves at its terminal event. */
+function runReply(
+	deps: Setup,
+	messages: Message[],
+	liveSteering?: LiveSteering,
+): Promise<Reply> {
+	const { promise, resolve } = Promise.withResolvers<Reply>();
+	const results: ToolResultMessage[] = [];
+	deps.sink.push = event => {
+		if (event.type === "done") resolve({ message: event.message, results });
+		else if (event.type === "error") resolve({ message: event.error, results });
+	};
+	// One provider for the whole session, like OMP's registration (re-created per reply here on purpose).
+	const streamSimple = createStreamSimple({
+		manager: deps.h.manager,
+		roster: deps.h.roster,
+		loadConfig: () => deps.config,
+		contextFor: () => deps.ctx,
+		createStream: () => ({ push: (event: AssistantMessageEvent) => deps.sink.push(event) }) as unknown as AssistantMessageEventStream,
+		imagesSupported: () => false,
+		executedMarker: MARKER,
+		login: async () => "",
+	});
+	streamSimple(MODEL, { messages } as Context, {
+		sessionId: "omp-1",
+		cwd: deps.cwd,
+		cursorOnToolResult: (result: ToolResultMessage) => results.push(result),
+		...(liveSteering ? { liveSteering } : {}),
+	} as never);
+	return promise;
+}
+
+const user = (text: string, timestamp = Date.now()): UserMessage => ({ role: "user", content: text, timestamp });
+const textOf = (message: AssistantMessage) => message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+const prompts = (record: string) =>
+	readFileSync(record, "utf8")
+		.trim()
+		.split("\n")
+		.map(line => JSON.parse(line) as { method?: string })
+		.filter(message => message.method === "session/prompt").length;
+
+describe("replies across one Antigravity turn", () => {
+	test("waiting on background work ends the reply, shows the work as an OMP job, and the job wakes the reply that continues the turn", async () => {
+		const deps = await setup(
+			{
+				"watch ci": [
+					chunk("Started the watcher.", "step-1"),
+					{ update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "gh run watch", kind: "execute", status: "in_progress", rawInput: { CommandLine: "gh run watch" } } },
+					{ sleep: 600 },
+					{ update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", content: [{ type: "content", content: { type: "text", text: "CI green" } }] } },
+					chunk("CI passed.", "step-3"),
+					endTurn,
+				],
+			},
+			{ backgroundAfterMs: 150 },
+		);
+		const first = user("watch ci", 1);
+		const one = await runReply(deps, [first]);
+		expect(one.message.stopReason).toBe("stop");
+		expect(textOf(one.message)).toBe("Started the watcher.");
+		// The running call's card ends with a note, not a failure; the turn goes on.
+		expect(one.results).toMatchObject([{ toolCallId: "t1", isError: false }]);
+		expect(isAgyPayload(one.message.providerPayload)).toBe(true);
+		expect(deps.jobs.map(job => job.label)).toEqual(["gh run watch"]);
+		// The job finishes with Antigravity's call: its result wakes OMP.
+		expect(await deps.jobs[0]?.result).toContain("CI green");
+		expect(deps.jobs[0]?.cancelled).toBe(false);
+
+		const notice = user("<system-notice>\nBackground job job-1 has completed.\nResume your work using the result below.\n\ngh run watch finished.\n</system-notice>", 2);
+		const two = await runReply(deps, [first, one.message, ...one.results, notice]);
+		expect(two.message.stopReason).toBe("stop");
+		expect(textOf(two.message)).toBe("CI passed.");
+		// The finished call is shown with its output in the reply that continues the turn.
+		expect(two.message.content.some(block => block.type === "toolCall" && block.id === "t1:end")).toBe(true);
+		expect(two.results).toMatchObject([{ toolCallId: "t1:end", content: [{ type: "text", text: expect.stringContaining("CI green") }] }]);
+		// The wake-up notice never reaches Antigravity: still one prompt.
+		expect(prompts(deps.record)).toBe(1);
+	});
+
+	test("OMP live steering ends the reply where the user steered; the steering's own reply continues the turn", async () => {
+		const deps = await setup({
+			"long task": [chunk("Working on it.", "step-1"), { sleep: 2_000 }, chunk("Should not appear.", "step-1"), endTurn],
+			"use tabs": [chunk("Switched to tabs.", "step-3"), endTurn],
+		});
+		let steered = false;
+		let accepted = false;
+		const steerMessage = user("use tabs", 2);
+		const steering: LiveSteering = {
+			wait: async signal => {
+				if (steered) return new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+				await Bun.sleep(100);
+			},
+			claim: async () => {
+				if (steered) return undefined;
+				steered = true;
+				return { messages: [steerMessage], accept: () => (accepted = true), reject: () => {} };
+			},
+		};
+		const first = user("long task", 1);
+		const one = await runReply(deps, [first], steering);
+		expect(accepted).toBe(true);
+		expect(one.message.stopReason).toBe("stop");
+		expect(textOf(one.message)).toBe("Working on it.");
+		const payload: unknown = one.message.providerPayload;
+		expect(isAgyPayload(payload) ? payload.messageId : undefined).toBe("step-1");
+
+		const two = await runReply(deps, [first, one.message, steerMessage]);
+		expect(textOf(two.message)).toBe("Switched to tabs.");
+		// The steering was sent once, while the turn ran.
+		expect(prompts(deps.record)).toBe(2);
+	});
+
+	test("a message typed while a reply streams goes into the running turn and ends the reply there", async () => {
+		const deps = await setup({
+			"long task": [chunk("Working on it.", "step-1"), { sleep: 2_000 }, chunk("Should not appear.", "step-1"), endTurn],
+			"use tabs": [chunk("Switched to tabs.", "step-3"), endTurn],
+		});
+		const first = user("long task", 1);
+		const pending = runReply(deps, [first]);
+		// Nothing to steer before the reply streams; then the typed text goes straight in.
+		expect(steerReply(deps.h.manager, "omp-2", [{ type: "text", text: "use tabs" }])).toBe(false);
+		let steered = false;
+		for (let i = 0; i < 100 && !steered; i++) {
+			await Bun.sleep(20);
+			steered = steerReply(deps.h.manager, "omp-1", [{ type: "text", text: "use tabs" }]);
+		}
+		expect(steered).toBe(true);
+		const one = await pending;
+		expect(textOf(one.message)).toBe("Working on it.");
+		// OMP delivers the queued message wrapped in its steering notice: recognised, not sent again.
+		const queued = user("<system-notice>\nUser interjection during work: priority; supersedes conflicting prior instructions.\n</system-notice>\nuse tabs", 2);
+		const two = await runReply(deps, [first, one.message, queued]);
+		expect(textOf(two.message)).toBe("Switched to tabs.");
+		expect(prompts(deps.record)).toBe(2);
+	});
+});
