@@ -35,7 +35,8 @@
     "test": "bun test tests/unit tests/integration",
     "test:live": "AGY_LIVE=1 bun test tests/live --timeout 600000",
     "pack:dry": "npm pack --dry-run",
-    "hooks": "git config core.hooksPath .githooks"
+    "hooks": "git config core.hooksPath .githooks",
+    "link-omp": "git config core.hooksPath .githooks && git config omp-antigravity-acp.autoInstall true && sh .githooks/omp-install"
   },
   "peerDependencies": {
     "@oh-my-pi/pi-ai": "19.5.1",

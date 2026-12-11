@@ -1,0 +1,13 @@
+#!/bin/sh
+# Install this checkout into the local OMP after commits, merges and checkouts.
+# Opt in with: bun run link-omp
+[ "$(git config --bool omp-antigravity-acp.autoInstall)" = true ] || exit 0
+root=$(git rev-parse --show-toplevel)
+# The installed omp, not the dev dependency's `omp` that `bun run` puts first on PATH.
+PATH=$(printf %s "$PATH" | tr ':' '\n' | grep -vx "$root/node_modules/.bin" | paste -sd: -)
+if ! command -v omp >/dev/null 2>&1; then
+	echo "omp-antigravity-acp: omp not found on PATH; plugin not installed" >&2
+	exit 0
+fi
+omp plugin install "$root" >/dev/null || echo "omp-antigravity-acp: omp plugin install failed" >&2
+exit 0

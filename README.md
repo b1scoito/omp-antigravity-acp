@@ -152,6 +152,7 @@ Requires [Bun](https://bun.sh) 1.3 or later.
 ```sh
 bun install
 bun run hooks       # use the repository's git hooks
+bun run link-omp    # install this checkout into OMP, again after every commit, merge and checkout
 bun run check       # type check
 bun run test        # unit and integration tests (no network)
 bun run test:live   # tests against a real, signed-in agy

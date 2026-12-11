@@ -33,13 +33,15 @@ OMP at runtime; in this repository they are dev dependencies used for types and 
 ```sh
 bun install
 bun run hooks       # pre-commit: type check and offline tests
+bun run link-omp    # opt in: install the checkout into the local OMP after commits, merges, checkouts
 bun run check       # tsc --noEmit (strict)
 bun run test        # unit + integration
 bun run test:live   # real agy; only for changes to protocol handling
 npm pack --dry-run  # package contents
 ```
 
-Run `bun run check` and `bun run test` before every commit. CI runs both on Linux and macOS.
+Run `bun run check` and `bun run test` before every commit. CI runs both on Windows, macOS and Linux.
+OMP loads extension changes only on restart (`/reload-plugins` does not reload extension tools or providers).
 
 ## Conventions
 
