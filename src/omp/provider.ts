@@ -18,7 +18,7 @@ import type { AgyPayload, LiveSession, SessionManager, TurnOutcome, TurnRun } fr
 import { answerPrompt, askUser } from "./ask.ts";
 import { BackgroundWait } from "./background.ts";
 import { buildHandoff, extractInput, historyBefore, isJobNotice, unseenMessages, userBlocks } from "./input.ts";
-import { liveToolSettler } from "./live-settle.ts";
+import { liveBridge } from "./live-settle.ts";
 import { askResult } from "./tools.ts";
 import { createPermissionAsker } from "./permissions.ts";
 import { MessageWriter } from "./writer.ts";
@@ -146,7 +146,7 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 			toolRendering: config?.toolRendering ?? "native",
 			executedMarker: deps.executedMarker,
 			onToolResult: options?.cursorOnToolResult,
-			onToolSettled: liveToolSettler(options),
+			live: liveBridge(options),
 			onStatus: text => ctx?.ui.setWorkingMessage(text),
 		});
 

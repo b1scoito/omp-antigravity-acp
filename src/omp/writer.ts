@@ -12,7 +12,8 @@ import type { PromptUsage } from "../acp/types.ts";
 import type { ToolRendering } from "../config/schema.ts";
 import type { AgyPayload } from "../sessions/manager.ts";
 import type { ToolEvent, TurnSink } from "../sessions/turn.ts";
-import { type AskQuestion, askQuestionsOf, continuingToolResult, type RunningCommand, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
+import type { LiveBridge } from "./live-settle.ts";
+import { type AskQuestion, askQuestionsOf, continuingToolResult, type RunningCommand, stepsOf, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
 
 /** The part of AssistantMessageEventStream this writer uses (keeps tests free of the host bundle). */
 export interface EventSink {
@@ -29,8 +30,8 @@ export interface WriterOptions {
 	executedMarker: symbol | undefined;
 	/** Where results of executed calls go (`SimpleStreamOptions.cursorOnToolResult`, or an agent transcript). */
 	onToolResult: ((result: ToolResultMessage) => unknown) | undefined;
-	/** Settles the call's card in the host UI as soon as its result is known (see `liveToolSettler`). */
-	onToolSettled?: ((result: ToolResultMessage) => void) | undefined;
+	/** The host's bridge for provider-executed calls: live card results, Antigravity's plan as OMP's todo list. */
+	live?: LiveBridge | undefined;
 	/** Transient progress text for the host spinner. */
 	onStatus(text: string | undefined): void;
 }
@@ -157,12 +158,19 @@ export class MessageWriter implements TurnSink {
 		this.#asks.delete(event.id);
 		this.#commands.delete(event.id);
 		// A task check reports on the newest command still running (Antigravity's background tasks).
-		this.#deliver(toOmpToolResult(event, toolName, [...this.#commands.values()]));
+		const result = toOmpToolResult(event, toolName, [...this.#commands.values()]);
+		const steps = stepsOf(event);
+		if (steps && this.#options.live) {
+			this.#options.onToolResult?.(result);
+			this.#options.live.todos(steps, result);
+			return;
+		}
+		this.#deliver(result);
 	}
 
 	#deliver(result: ToolResultMessage): void {
 		this.#options.onToolResult?.(result);
-		this.#options.onToolSettled?.(result);
+		this.#options.live?.settle(result);
 	}
 
 	#append(kind: "text" | "thinking", delta: string, messageId: string | undefined): void {

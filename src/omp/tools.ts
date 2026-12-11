@@ -5,7 +5,7 @@
  * their results are handed to OMP as tool-result messages. Commands, reads, edits, writes, plan steps,
  * background-work management and questions map onto OMP's `bash`, `read`, `edit`, `write`, `todo`,
  * `task`, `eval`, `web_search` and `ask` cards (management as `proc://` reads and kills); every other Antigravity tool keeps its own name and arguments. Results also settle
- * the card live (see `liveToolSettler`).
+ * the card live (see `liveBridge`).
  */
 
 import { readFileSync, statSync } from "node:fs";
@@ -306,7 +306,7 @@ function stepsResult(event: ToolEvent): ToolResultMessage {
 		content: [{ type: "text", text: tasks.map(t => `[${t.status === "completed" ? "x" : t.status === "in_progress" ? ">" : " "}] ${t.content}`).join("\n") }],
 		isError: event.status === "failed",
 		timestamp: Date.now(),
-		// `view`: shown as a checklist, never taken over as this OMP session's own todo list.
+		// `view` here: the session's todo list follows Antigravity's plan through the host bridge (`liveBridge`).
 		details: { op: "view", phases: [{ name: "Antigravity plan", tasks }] },
 	};
 }

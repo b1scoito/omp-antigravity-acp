@@ -85,7 +85,7 @@ Antigravity's tool calls are shown with OMP's own tool cards:
 | `read_file` | read, with the line range |
 | `edit_file`, `write_file` in append mode | edit, with a diff |
 | `write_file` | write |
-| `update_steps` | todo checklist (does not replace your OMP todo list) |
+| `update_steps` | todo: Antigravity's plan is this session's todo list (HUD and `todo` state) |
 | `ask_question` | OMP's ask dialog; the answer continues the reply |
 | `manage_task`, `manage_subagents`, `swarm` | read of `proc://` (status, list) or write to `proc://<id>/kill`, as OMP's agents manage background jobs (`swarm add` shows as task) |
 | `invoke_subagent`, `schedule` | task |

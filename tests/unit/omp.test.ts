@@ -8,7 +8,7 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { answerPrompt, askUser } from "../../src/omp/ask.ts";
 import { buildHandoff, extractInput, historyBefore, unseenMessages } from "../../src/omp/input.ts";
 import { askResult, commandOutputText, editPreview } from "../../src/omp/tools.ts";
-import { liveToolSettler } from "../../src/omp/live-settle.ts";
+import { liveBridge } from "../../src/omp/live-settle.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { RequestPermissionRequest } from "../../src/acp/types.ts";
@@ -478,23 +478,33 @@ describe("MessageWriter", () => {
 		expect(results[0]?.details).toEqual({ proc: { job: { id: "task-2", type: "bash", status: "running", label: "sleep 8; echo hi", durationMs: expect.any(Number) } } });
 	});
 
-	test("results settle their cards live through the host's provider-execution bridge", async () => {
+	test("results settle their cards live through the host's provider-execution bridge; the plan becomes OMP's todo list", async () => {
 		const settled: string[] = [];
-		const bridge = { editSettled: (r: ToolResultMessage) => settled.push(r.toolCallId) };
-		const settle = liveToolSettler({ loadCursorExecHandlers: async () => bridge });
-		expect(liveToolSettler({})).toBeUndefined();
-		const events: AssistantMessageEvent[] = [];
-		const w = new MessageWriter({ id: "m", provider: "agy", api: "x" }, { push: e => events.push(e) }, {
+		const synced: unknown[] = [];
+		const bridge = {
+			editSettled: (r: ToolResultMessage) => settled.push(r.toolCallId),
+			todoSync: (snapshot: unknown, id: string) => synced.push([snapshot, id]),
+		};
+		const live = liveBridge({ loadCursorExecHandlers: async () => bridge });
+		expect(liveBridge({})).toBeUndefined();
+		const results: ToolResultMessage[] = [];
+		const w = new MessageWriter({ id: "m", provider: "agy", api: "x" }, { push: () => {} }, {
 			toolRendering: "native",
 			executedMarker: MARKER,
-			onToolResult: () => {},
-			onToolSettled: settle,
+			onToolResult: r => results.push(r),
+			live,
 			onStatus: () => {},
 		});
 		w.tool({ id: "b", phase: "start", title: "ls", kind: "execute", status: "in_progress", rawInput: { CommandLine: "ls" }, paths: [] });
 		w.tool({ id: "b", phase: "end", title: "ls", kind: "execute", status: "completed", rawOutput: { output: "a\n", exit_code: 0 }, paths: [] });
+		const plan = { id: "p", title: "plan", name: "update_steps", rawInput: { steps: [{ title: "Build", status: "in_progress" }, { title: "Ship", status: "pending" }] }, paths: [] };
+		w.tool({ ...plan, phase: "start", status: "in_progress" });
+		w.tool({ ...plan, phase: "end", status: "completed" });
 		await Bun.sleep(0);
 		expect(settled).toEqual(["b"]);
+		expect(synced).toEqual([[{ todos: [{ content: "Build", status: "in_progress" }, { content: "Ship", status: "pending" }], merged: false }, "p"]]);
+		// Both results are still recorded for the transcript.
+		expect(results.map(r => r.toolCallId)).toEqual(["b", "p"]);
 	});
 
 	test("tool calls are not shown when hidden or when the host has no executed marker", () => {

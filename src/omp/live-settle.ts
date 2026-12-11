@@ -12,20 +12,48 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "../util/guards.ts";
 
-export function liveToolSettler(options: unknown): ((result: ToolResultMessage) => void) | undefined {
+export interface TodoTask {
+	content: string;
+	status: "pending" | "in_progress" | "completed" | "abandoned";
+}
+
+/** The host's provider-executed-tool bridge, as far as Antigravity's results use it. */
+export interface LiveBridge {
+	/** End a call's card with its result. */
+	settle(result: ToolResultMessage): void;
+	/**
+	 * Antigravity's plan becomes this OMP session's todo list (the HUD and `todo` state follow it, and
+	 * it survives reloads), like OMP's Cursor provider mirrors Cursor's server-owned todos; the card
+	 * ends with it.
+	 */
+	todos(tasks: TodoTask[], result: ToolResultMessage): void;
+}
+
+export function liveBridge(options: unknown): LiveBridge | undefined {
 	if (!isRecord(options)) return undefined;
 	const loaded = options.cursorExecHandlers;
 	const load = options.loadCursorExecHandlers;
 	if (loaded === undefined && typeof load !== "function") return undefined;
 	let bridge: Promise<unknown> | undefined;
-	return result => {
+	const withHandlers = (use: (handlers: Record<string, unknown>) => void) => {
 		bridge ??= loaded !== undefined ? Promise.resolve(loaded) : Promise.resolve().then(() => (typeof load === "function" ? load() : undefined));
 		void bridge
 			.then(handlers => {
-				if (isRecord(handlers) && typeof handlers.editSettled === "function") handlers.editSettled(result);
+				if (isRecord(handlers)) use(handlers);
 			})
 			.catch(() => {
 				// Cosmetic: the result still reaches the transcript through `cursorOnToolResult`.
 			});
+	};
+	return {
+		settle: result =>
+			withHandlers(handlers => {
+				if (typeof handlers.editSettled === "function") handlers.editSettled(result);
+			}),
+		todos: (tasks, result) =>
+			withHandlers(handlers => {
+				if (typeof handlers.todoSync === "function") handlers.todoSync({ todos: tasks, merged: false }, result.toolCallId, null, "update");
+				else if (typeof handlers.editSettled === "function") handlers.editSettled(result);
+			}),
 	};
 }
