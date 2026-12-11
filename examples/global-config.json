@@ -1,0 +1,16 @@
+{
+  "$schema": "../config.schema.json",
+  "toolRendering": "native",
+  "restoreSessions": true,
+  "timeouts": {
+    "inactivityMs": 900000,
+    "quietNoticeMs": 30000
+  },
+  "idleShutdownMs": 600000,
+  "diagnostics": {
+    "protocolLog": false,
+    "categories": [
+      "protocol"
+    ]
+  }
+}

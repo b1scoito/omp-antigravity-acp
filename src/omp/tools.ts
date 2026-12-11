@@ -1,0 +1,451 @@
+/**
+ * Antigravity's own tool calls as OMP tool calls, so they render with OMP's native tool cards.
+ *
+ * The calls are marked as already executed (OMP's provider-executed marker), so OMP never runs them;
+ * their results are handed to OMP as tool-result messages. Commands, reads, edits, writes, plan steps,
+ * background-task checks and questions map onto OMP's `bash`, `read`, `edit`, `write`, `todo`, `wait`
+ * and `ask` cards; every other Antigravity tool keeps its own name and arguments. Results also settle
+ * the card live (see `liveToolSettler`).
+ */
+
+import { readFileSync, statSync } from "node:fs";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { editDiffString } from "@oh-my-pi/pi-natives";
+import type { ToolEvent } from "../sessions/turn.ts";
+import { isRecord } from "../util/guards.ts";
+
+export interface OmpToolCall {
+	name: string;
+	arguments: Record<string, unknown>;
+}
+
+function stringField(input: unknown, keys: readonly string[]): string | undefined {
+	if (!isRecord(input)) return undefined;
+	for (const key of keys) {
+		const value = input[key];
+		if (typeof value === "string" && value.length > 0) return value;
+	}
+	return undefined;
+}
+
+const COMMAND_KEYS = ["CommandLine", "command", "Command", "cmd"];
+const PATH_KEYS = ["AbsolutePath", "path", "Path", "FilePath", "TargetFile", "file_path"];
+
+/** One question of an `ask` call, in OMP's ask-tool shape. */
+export interface AskQuestion {
+	id: string;
+	question: string;
+	options: Array<{ label: string }>;
+	multi?: boolean;
+}
+
+/**
+ * Antigravity's `ask_question` (it cannot ask over ACP, so it ends the turn and repeats the question
+ * as text) as OMP `ask` questions; undefined for any other call.
+ */
+export function askQuestionsOf(event: Pick<ToolEvent, "name" | "rawInput">): AskQuestion[] | undefined {
+	if (event.name !== "ask_question" || !isRecord(event.rawInput) || !Array.isArray(event.rawInput.questions)) return undefined;
+	const questions: AskQuestion[] = [];
+	for (const [index, item] of event.rawInput.questions.entries()) {
+		if (!isRecord(item) || typeof item.question !== "string") continue;
+		const options = Array.isArray(item.options)
+			? item.options.flatMap(option => (typeof option === "string" ? [{ label: option }] : isRecord(option) && typeof option.label === "string" ? [{ label: option.label }] : []))
+			: [];
+		questions.push({ id: `q${index + 1}`, question: item.question, options, ...(item.multi === true || item.multiSelect === true ? { multi: true } : {}) });
+	}
+	return questions.length > 0 ? questions : undefined;
+}
+
+/** Antigravity's replace-in-file tools (`edit_file` and its older names). */
+const REPLACE_TOOLS: Record<string, true> = { edit_file: true, replace_file_content: true, multi_replace_file_content: true };
+/** Antigravity's whole-file write tools. */
+const WRITE_TOOLS: Record<string, true> = { write_file: true, write_to_file: true };
+/** Files larger than this are not read for an edit preview. */
+const PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
+
+interface Replacement {
+	target: string;
+	replacement: string;
+}
+
+function replacementsOf(input: Record<string, unknown>): Replacement[] {
+	const list = Array.isArray(input.Edits) ? input.Edits : Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks : [input];
+	return list.flatMap(item => {
+		const target = stringField(item, ["Target", "TargetContent", "old_string"]);
+		const replacement = isRecord(item) ? (item.Replacement ?? item.ReplacementContent ?? item.new_string) : undefined;
+		return target !== undefined && typeof replacement === "string" ? [{ target, replacement }] : [];
+	});
+}
+
+/**
+ * The edit as OMP's numbered diff, before Antigravity applies it (OMP shows a card's diff from its
+ * arguments while the result is pending): the replacements applied to the file as it is now, or
+ * each replacement on its own when the file or a target cannot be found.
+ */
+export function editPreview(path: string, replacements: readonly Replacement[]): string | undefined {
+	if (replacements.length === 0) return undefined;
+	try {
+		if (statSync(path).size <= PREVIEW_MAX_BYTES) {
+			const before = readFileSync(path, "utf8");
+			let after = before;
+			for (const { target, replacement } of replacements) {
+				const at = target ? after.indexOf(target) : -1;
+				if (at < 0) throw new Error("target not found");
+				after = after.slice(0, at) + replacement + after.slice(at + target.length);
+			}
+			return editDiffString(before, after, path).diff;
+		}
+	} catch {
+		// Fall through to the replacements on their own.
+	}
+	return replacements.map(r => editDiffString(r.target, r.replacement, path).diff).join("\n");
+}
+
+type StepStatus = "pending" | "in_progress" | "completed" | "abandoned";
+const STEP_STATUS: Record<string, StepStatus> = { pending: "pending", in_progress: "in_progress", done: "completed", completed: "completed", cancelled: "abandoned", skipped: "abandoned" };
+
+/** Antigravity's plan steps (`update_steps`) as OMP todo tasks. */
+export function stepsOf(event: Pick<ToolEvent, "name" | "rawInput">): Array<{ content: string; status: StepStatus }> | undefined {
+	if (event.name !== "update_steps" || !isRecord(event.rawInput) || !Array.isArray(event.rawInput.steps)) return undefined;
+	return event.rawInput.steps.flatMap(step =>
+		isRecord(step) && typeof step.title === "string" ? [{ content: step.title, status: STEP_STATUS[String(step.status)] ?? "pending" }] : [],
+	);
+}
+
+/** OMP's line selector for a read (`:50-80`, `:50-`), from Antigravity's 1-based inclusive range. */
+function lineRange(input: Record<string, unknown>): string {
+	const start = typeof input.StartLine === "number" ? input.StartLine : undefined;
+	const end = typeof input.EndLine === "number" ? input.EndLine : undefined;
+	if (start === undefined && end === undefined) return "";
+	return `:${start ?? 1}-${end ?? ""}`;
+}
+
+function appendPreview(path: string, content: string): string | undefined {
+	let before = "";
+	try {
+		if (statSync(path).size <= PREVIEW_MAX_BYTES) before = readFileSync(path, "utf8");
+	} catch {
+		// A new file: the whole content is added.
+	}
+	return editDiffString(before, before + content, path).diff || undefined;
+}
+
+function strings(value: unknown): string[] {
+	return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
+/** The timing of a `schedule` call, as a job label (a cron expression or a delay, then the prompt). */
+function scheduleLabel(input: Record<string, unknown>): string {
+	const prompt = stringField(input, ["Prompt"]) ?? "";
+	const cron = stringField(input, ["CronExpression"]);
+	const when = cron ? `cron ${cron}` : typeof input.DurationSeconds === "number" ? `in ${input.DurationSeconds}s` : "scheduled";
+	return prompt ? `${when}: ${prompt.split("\n")[0]}` : when;
+}
+
+/** Antigravity's agent-management tools, background work and messages as OMP's own cards. */
+const SPECIAL_CALLS: Record<string, (input: Record<string, unknown>, event: ToolEvent) => OmpToolCall | undefined> = {
+	// A background task check: OMP's job card (`wait`).
+	manage_task: input => {
+		const id = stringField(input, ["TaskId", "taskId"]);
+		return { name: "wait", arguments: id ? { ids: [id] } : {} };
+	},
+	manage_subagents: input => ({ name: "wait", arguments: { ids: strings(input.ConversationIds) } }),
+	schedule: input => ({ name: "wait", arguments: { schedule: scheduleLabel(input) } }),
+	// A subagent run: OMP's task card.
+	invoke_subagent: input => {
+		const workspace = stringField(input, ["Workspace"]);
+		return {
+			name: "task",
+			arguments: {
+				name: stringField(input, ["Role"]) ?? "subagent",
+				agent: stringField(input, ["TypeName"]) ?? "subagent",
+				task: stringField(input, ["Prompt"]) ?? "",
+				...(workspace === "branch" || workspace === "share" ? { isolated: true } : {}),
+			},
+		};
+	},
+	swarm: input => {
+		const action = stringField(input, ["action"]) ?? "status";
+		const name = stringField(input, ["name"]) ?? "worker";
+		if (action !== "add") return { name: "wait", arguments: { swarm: action, ...(input.name ? { ids: [name] } : {}) } };
+		const brief = stringField(input, ["brief"]) ?? "";
+		const slices = strings(input.tasks);
+		const copies = typeof input.n === "number" && input.n > 1 ? input.n : 1;
+		const isolated = input.workspace === "branch" || input.workspace === "share";
+		if (slices.length > 0 || copies > 1) {
+			const count = slices.length > 0 ? slices.length : copies;
+			return {
+				name: "task",
+				arguments: {
+					tasks: Array.from({ length: count }, (_, i) => ({
+						name: `${name}-${i + 1}`,
+						agent: "swarm",
+						task: slices[i] ? `${brief}\n\n${slices[i]}`.trim() : brief,
+						...(isolated ? { isolated: true } : {}),
+					})),
+				},
+			};
+		}
+		return { name: "task", arguments: { name, agent: "swarm", task: brief, ...(isolated ? { isolated: true } : {}) } };
+	},
+	// A subagent definition: an agent file, as OMP's own agents are defined.
+	define_subagent: input => {
+		const name = stringField(input, ["Name"]) ?? "subagent";
+		const description = stringField(input, ["Description"]) ?? "";
+		const content = `---\nname: ${name}\ndescription: ${description.replace(/\n/g, " ")}\n---\n\n${stringField(input, ["SystemPrompt"]) ?? ""}`;
+		return { name: "write", arguments: { path: `agents/${name}.md`, content } };
+	},
+	// A message to another agent: OMP writes messages to `agent://<id>`.
+	send_message: input => ({
+		name: "write",
+		arguments: { path: `agent://${stringField(input, ["Recipient"]) ?? "agent"}`, content: stringField(input, ["Message"]) ?? "" },
+	}),
+	search_web: input => {
+		const query = stringField(input, ["query"]) ?? "";
+		const domain = stringField(input, ["domain"]);
+		return { name: "web_search", arguments: { query: domain ? `${query} site:${domain}` : query } };
+	},
+	// A workflow is a Python script Antigravity runs: OMP's eval cell.
+	run_workflow: input => {
+		const description = stringField(input, ["Description"]);
+		const scriptPath = stringField(input, ["ScriptPath"]);
+		const code = stringField(input, ["Script"]) ?? `# ${scriptPath ?? "workflow"}${isRecord(input.Args) ? `\n# args: ${JSON.stringify(input.Args)}` : ""}`;
+		return { name: "eval", arguments: { cells: [{ language: "python", code, ...(description ? { title: description } : {}) }] } };
+	},
+};
+
+export function toOmpToolCall(event: ToolEvent): OmpToolCall {
+	const questions = askQuestionsOf(event);
+	if (questions) return { name: "ask", arguments: { questions } };
+	const steps = stepsOf(event);
+	if (steps) {
+		// The card's head names the change, like OMP's own todo calls.
+		const current = steps.find(s => s.status === "in_progress");
+		const args = current
+			? { op: "start", task: current.content }
+			: steps.every(s => s.status === "completed")
+				? { op: "done", task: steps.map(s => s.content) }
+				: { op: "init", items: steps.map(s => s.content) };
+		return { name: "todo", arguments: args };
+	}
+	const input = isRecord(event.rawInput) ? event.rawInput : {};
+	const special = event.name ? SPECIAL_CALLS[event.name]?.(input, event) : undefined;
+	if (special) return special;
+	const filePath = stringField(input, PATH_KEYS) ?? event.paths[0];
+	if (event.name && REPLACE_TOOLS[event.name] && filePath) {
+		const preview = editPreview(filePath, replacementsOf(input));
+		return { name: "edit", arguments: { path: filePath, ...(preview ? { previewDiff: preview } : {}) } };
+	}
+	if (event.name && WRITE_TOOLS[event.name] && filePath) {
+		const content = stringField(input, ["Content", "CodeContent", "content"]) ?? "";
+		if (input.Append === true) {
+			// An append is an edit at the end of the file, shown as its diff.
+			const preview = appendPreview(filePath, content);
+			return { name: "edit", arguments: { path: filePath, ...(preview ? { previewDiff: preview } : {}) } };
+		}
+		return { name: "write", arguments: { path: filePath, content } };
+	}
+	if (event.kind === "execute") {
+		const command = stringField(event.rawInput, COMMAND_KEYS) ?? event.title;
+		return { name: "bash", arguments: { command } };
+	}
+	if (event.kind === "read") {
+		const path = stringField(event.rawInput, PATH_KEYS) ?? event.paths[0];
+		if (path) return { name: "read", arguments: { path: `${path}${lineRange(input)}` } };
+	}
+	const name = event.name ?? (event.kind ? `antigravity_${event.kind}` : "antigravity_tool");
+	return { name, arguments: isRecord(event.rawInput) ? event.rawInput : { title: event.title } };
+}
+
+function exitCodeOf(rawOutput: unknown): number | undefined {
+	if (!isRecord(rawOutput)) return undefined;
+	const code = rawOutput.exit_code ?? rawOutput.exitCode;
+	return typeof code === "number" ? code : undefined;
+}
+
+function fileResult(event: ToolEvent, toolName: string): ToolResultMessage {
+	const [diff] = event.diffs ?? [];
+	const failed = event.status === "failed";
+	const rendered = diff && !failed ? editDiffString(diff.oldText ?? "", diff.newText, diff.path) : undefined;
+	const path = diff?.path ?? event.paths[0] ?? "";
+	return {
+		role: "toolResult",
+		toolCallId: event.id,
+		toolName,
+		content: [{ type: "text", text: failed ? event.output?.trim() || "Failed" : `${diff?.oldText === undefined && toolName === "write" ? "Wrote" : "Updated"} ${path}` }],
+		isError: failed,
+		timestamp: Date.now(),
+		details: {
+			diff: rendered?.diff ?? "",
+			path,
+			...(rendered?.firstChangedLine ? { firstChangedLine: rendered.firstChangedLine } : {}),
+			...(diff && diff.oldText === undefined ? { op: "create" } : {}),
+		},
+	};
+}
+
+function stepsResult(event: ToolEvent): ToolResultMessage {
+	const tasks = stepsOf(event) ?? [];
+	return {
+		role: "toolResult",
+		toolCallId: event.id,
+		toolName: "todo",
+		content: [{ type: "text", text: tasks.map(t => `[${t.status === "completed" ? "x" : t.status === "in_progress" ? ">" : " "}] ${t.content}`).join("\n") }],
+		isError: event.status === "failed",
+		timestamp: Date.now(),
+		// `view`: shown as a checklist, never taken over as this OMP session's own todo list.
+		details: { op: "view", phases: [{ name: "Antigravity plan", tasks }] },
+	};
+}
+
+/** Actions of Antigravity's management tools that stop what they name. */
+const STOP_ACTIONS: Record<string, true> = { kill: true, kill_all: true, terminate: true, stop: true, cancel: true };
+
+interface Job {
+	id: string;
+	type: string;
+	status: "running" | "completed" | "failed" | "cancelled";
+	label: string;
+	durationMs: number;
+	resultText?: string;
+}
+
+/** A result for OMP's job card (`wait`): one tile per job, the tool's own text as the result. */
+function jobsResult(event: ToolEvent, jobs: Job[]): ToolResultMessage {
+	const output = event.output?.trim();
+	return {
+		role: "toolResult",
+		toolCallId: event.id,
+		toolName: "wait",
+		content: [{ type: "text", text: output || jobs.map(j => `${j.label}: ${j.status}`).join("\n") }],
+		isError: event.status === "failed",
+		timestamp: Date.now(),
+		details: { jobs },
+	};
+}
+
+/**
+ * Jobs a management call reports on. Antigravity names background tasks by id only, so a task
+ * check reports on the newest command still running (it runs long commands in the background).
+ */
+function managedJobs(event: ToolEvent, running: readonly string[]): Job[] {
+	const input = isRecord(event.rawInput) ? event.rawInput : {};
+	const failed = event.status === "failed";
+	const output = event.output?.trim();
+	const action = (stringField(input, ["Action", "action"]) ?? "status").toLowerCase();
+	const stopped = STOP_ACTIONS[action] === true;
+	const status = (fallback: Job["status"]): Job["status"] => (failed ? "failed" : stopped ? "cancelled" : fallback);
+	const summary = (label: string): Job[] => [{ id: action, type: "task", status: status("completed"), label, durationMs: 0, ...(output ? { resultText: output } : {}) }];
+	switch (event.name) {
+		case "manage_task": {
+			const id = stringField(input, ["TaskId", "taskId"]);
+			if (action === "list") return running.length ? running.map((command, i) => ({ id: `task-${i + 1}`, type: "bash", status: "running", label: command, durationMs: 0 })) : summary("background tasks");
+			const command = running.at(-1);
+			return [{ id: id ?? event.id, type: "bash", status: status(command ? "running" : "completed"), label: command ?? `${action} ${id?.split("/").at(-1) ?? ""}`.trim(), durationMs: 0, ...(output ? { resultText: output } : {}) }];
+		}
+		case "manage_subagents": {
+			const ids = strings(input.ConversationIds);
+			if (ids.length) return ids.map(id => ({ id, type: "task", status: status("running"), label: id, durationMs: 0 }));
+			return summary(action === "kill_all" ? "all subagents" : "subagents");
+		}
+		case "schedule":
+			return [{ id: "schedule", type: "task", status: status("running"), label: scheduleLabel(input), durationMs: 0, ...(output ? { resultText: output } : {}) }];
+		default: {
+			const name = stringField(input, ["name"]);
+			return name && stopped ? [{ id: name, type: "task", status: status("cancelled"), label: name, durationMs: 0 }] : summary(`swarm ${action}`);
+		}
+	}
+}
+
+function searchResult(event: ToolEvent): ToolResultMessage {
+	const input = isRecord(event.rawInput) ? event.rawInput : {};
+	const answer = event.output?.trim() ?? "";
+	return {
+		role: "toolResult",
+		toolCallId: event.id,
+		toolName: "web_search",
+		// agy 1.5.29 reports a search's completion without its results; only the model sees them.
+		content: [{ type: "text", text: answer || "Antigravity does not share search results with the editor." }],
+		isError: event.status === "failed",
+		timestamp: Date.now(),
+		...(answer ? { details: { response: { provider: "antigravity", answer, searchQueries: [stringField(input, ["query"]) ?? ""] } } } : {}),
+	};
+}
+
+/** Tools whose results are their own text (subagent launches, workflows, messages, definitions). */
+function textResult(event: ToolEvent, toolName: string): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: event.id,
+		toolName,
+		content: [{ type: "text", text: event.output?.trim() || (event.status === "failed" ? "Failed" : "Done") }],
+		isError: event.status === "failed",
+		timestamp: Date.now(),
+	};
+}
+
+/**
+ * A command's own output, as OMP's bash card shows it: Antigravity wraps it in
+ * "Duration: …\nCommand exited with code N.\n\nCommand output:\n…" (or "No output from the command.").
+ */
+export function commandOutputText(raw: string): string {
+	const text = raw.replace(/\r\n/g, "\n");
+	const marker = text.indexOf("Command output:\n");
+	if (marker >= 0) return text.slice(marker + "Command output:\n".length);
+	return /^(?:Duration: [^\n]*\n)?Command exited with code -?\d+\.\s*(?:No output from the command\.)?\s*$/.test(text) ? "" : text;
+}
+
+/** `running`: commands of this reply still running (for background-task checks). */
+export function toOmpToolResult(event: ToolEvent, toolName: string, running: readonly string[] = []): ToolResultMessage {
+	if (toolName === "wait") return jobsResult(event, managedJobs(event, running));
+	if (toolName === "web_search") return searchResult(event);
+	if (toolName === "task" || toolName === "eval" || event.name === "send_message" || event.name === "define_subagent") return textResult(event, toolName);
+	if (toolName === "edit" || toolName === "write") return fileResult(event, toolName);
+	if (toolName === "todo") return stepsResult(event);
+	const exitCode = exitCodeOf(event.rawOutput);
+	// A command's own output reads like OMP's bash card; agy's text wraps it in "Command exited…".
+	const commandOutput =
+		toolName === "bash" && isRecord(event.rawOutput) && typeof event.rawOutput.output === "string" ? commandOutputText(event.rawOutput.output) : undefined;
+	const parts: string[] = [];
+	if (commandOutput !== undefined) {
+		if (commandOutput.trim()) parts.push(commandOutput.trimEnd());
+	} else if (event.output?.trim()) {
+		parts.push(event.output.trimEnd());
+	}
+	for (const diff of event.diffs ?? []) parts.push(`Edited ${diff.path}`);
+	return {
+		role: "toolResult",
+		toolCallId: event.id,
+		toolName,
+		content: [{ type: "text", text: parts.join("\n") || (event.status === "failed" ? "Failed" : "(no output)") }],
+		isError: event.status === "failed" || (exitCode !== undefined && exitCode !== 0),
+		timestamp: Date.now(),
+		...(exitCode === undefined ? {} : { details: { exitCode } }),
+	};
+}
+
+/** Result for a call the turn ended without reporting (cancelled, failed, runtime exit). */
+export function unfinishedToolResult(id: string, toolName: string): ToolResultMessage {
+	if (toolName === "ask") return askResult(id, undefined);
+	return {
+		role: "toolResult",
+		toolCallId: id,
+		toolName,
+		content: [{ type: "text", text: "Antigravity did not report a result before the turn ended." }],
+		isError: true,
+		timestamp: Date.now(),
+	};
+}
+
+/** The user's answers to an `ask` call (undefined: not answered here; the question stays in the reply). */
+export function askResult(id: string, answers: Array<{ question: AskQuestion; answer: string }> | undefined): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "ask",
+		content: [{ type: "text", text: answers ? answers.map(a => `${a.question.question}\n${a.answer}`).join("\n\n") : "Not answered here; the question is in Antigravity's reply." }],
+		isError: false,
+		timestamp: Date.now(),
+		details: { answers: (answers ?? []).map(a => ({ name: a.question.id, question: a.question.question, answer: a.answer })) },
+	};
+}

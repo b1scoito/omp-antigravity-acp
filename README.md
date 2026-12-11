@@ -1,0 +1,146 @@
+# omp-antigravity-acp
+
+An extension for [Oh My Pi](https://github.com/can1357/oh-my-pi) (OMP) that uses the official
+Antigravity CLI (`agy`) as the agent behind OMP sessions. It talks to `agy acp` over the
+[Agent Client Protocol](https://agentclientprotocol.com/).
+
+Antigravity does the work: inference, context, tools, permission rules and its agent loop, under your
+own Antigravity sign-in. OMP shows it: model and reasoning selection, streaming text and thinking,
+tool cards, approval dialogs, cancellation and session history.
+
+This project is not affiliated with Google or with the OMP project.
+
+## Requirements
+
+- Oh My Pi 19.5 or later.
+- Antigravity CLI, signed in. `agy models` should list your models.
+- macOS or Linux.
+
+## Install
+
+```sh
+omp plugin install github:b1scoito/omp-antigravity-acp
+```
+
+From a local checkout:
+
+```sh
+omp plugin install /path/to/omp-antigravity-acp
+```
+
+Restart OMP after installing. On startup the extension discovers your Antigravity models in the
+background. They appear in `/model` under the provider `agy`.
+
+To remove it:
+
+```sh
+omp plugin uninstall omp-antigravity-acp
+rm -rf ~/.omp/agent/antigravity-acp   # optional: model cache, session map, logs
+```
+
+Antigravity keeps its own conversations; they are not removed.
+
+## Usage
+
+Select a model in `/model` (for example `agy/gemini-4-neon`) and send a message. Each message runs
+one Antigravity turn.
+
+- The thinking level selects the model's Antigravity reasoning level (for Gemini 4 Neon: low,
+  medium, high, xhigh).
+- Esc cancels the turn.
+- `/login` has an entry named "Antigravity (agy CLI)". It runs `agy login`, or confirms an
+  existing sign-in. Credentials stay with `agy`; OMP stores only a marker.
+- Approvals follow your OMP approval settings (`tools.approvalMode`, `tools.approval`,
+  `tools.restrictedFolders`). With the default mode, nothing asks.
+
+Antigravity's tool calls are shown with OMP's own tool cards:
+
+| Antigravity tool | Shown as |
+| --- | --- |
+| `run_command` | bash |
+| `read_file` | read, with the line range |
+| `edit_file`, `write_file` in append mode | edit, with a diff |
+| `write_file` | write |
+| `update_steps` | todo checklist (does not replace your OMP todo list) |
+| `ask_question` | OMP's ask dialog; the answer continues the reply |
+| `manage_task`, `manage_subagents`, `schedule`, `swarm` | wait, with job tiles (`swarm add` shows as task) |
+| `invoke_subagent` | task |
+| `run_workflow` | eval (Python) |
+| `search_web` | web search |
+| `send_message` | write to `agent://<id>` |
+| `define_subagent` | write of `agents/<name>.md` |
+
+These calls run inside Antigravity. OMP displays them and never runs them itself.
+
+### Commands
+
+| Command | Description |
+| --- | --- |
+| `/antigravity` | Menu of the commands below. |
+| `/antigravity model [id[:level]]` | Switch to an Antigravity model. |
+| `/antigravity effort [level]` | Set the reasoning level. |
+| `/antigravity mode [mode]` | Antigravity mode for this session: `default`, `accept-edits`, `auto`, `plan`. |
+| `/antigravity sessions [id]` | Continue an earlier Antigravity conversation of this project. |
+| `/antigravity commands` | Run one of Antigravity's own slash commands. |
+| `/antigravity send <text>` | Send text to Antigravity as is. |
+| `/antigravity steer <text>` | Steer the running turn. |
+| `/antigravity compact` | Run Antigravity's `/compact`. |
+| `/antigravity delegate <task>` | Run a task on Antigravity in the Agent Hub. |
+| `/antigravity status` | Model, level, mode, context use and last error. |
+| `/antigravity refresh` | Discover models again. |
+| `/antigravity doctor` | Write a diagnostics report to `~/.omp/agent/antigravity-acp/doctor.md`. |
+| `/antigravity restart` | Stop the Antigravity processes. They start again on the next message. |
+
+### Sessions
+
+- `omp -c` and `/resume` continue the same Antigravity conversation.
+- If the Antigravity conversation has not seen part of the OMP session (for example earlier
+  messages answered by another model), that part is sent once with the next message.
+- A message whose turn already ran tools is not sent again automatically.
+- OMP compaction is skipped for these models. Antigravity manages its own context.
+
+## Configuration
+
+Settings are optional. They live in `~/.omp/agent/antigravity-acp/config.json` and, per project,
+in `.omp/antigravity-acp.json`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) and the
+[examples](examples).
+
+## Limitations
+
+- OMP's own tools, rules and system prompt do not apply to Antigravity turns.
+- A message typed while a turn runs is queued by OMP. Use `/antigravity steer` to steer the running
+  turn instead.
+- Antigravity does not send search or workflow results to the editor, so those cards show no result
+  text.
+- Live tool output relies on an OMP host interface for provider-run tools. Without it, output shows
+  after the session is reloaded.
+- Rewinding an OMP branch starts a new Antigravity conversation; Antigravity conversations cannot
+  be rewound.
+- Which models are available is decided by Google per account.
+
+Tested with OMP 19.5.1 and Antigravity CLI 1.5.29 on macOS arm64.
+
+## Documentation
+
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md): all settings.
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): common errors and what to do.
+- [docs/SECURITY.md](docs/SECURITY.md): what the extension does and does not touch.
+- [docs/FINDINGS.md](docs/FINDINGS.md): protocol notes on `agy acp`.
+
+## Development
+
+Requires [Bun](https://bun.sh) 1.3 or later.
+
+```sh
+bun install
+bun run hooks       # use the repository's git hooks
+bun run check       # type check
+bun run test        # unit and integration tests (no network)
+bun run test:live   # tests against a real, signed-in agy
+```
+
+See [AGENTS.md](AGENTS.md) for the code layout and conventions.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

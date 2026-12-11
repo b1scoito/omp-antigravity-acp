@@ -1,0 +1,6 @@
+#!/bin/sh
+# Type check and the offline test suite before each commit.
+# Enable with: bun run hooks
+set -e
+bun run check
+bun run test

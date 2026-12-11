@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Package output
+*.tgz
+
+# Logs and local state
+*.log
+.env
+.env.*
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/

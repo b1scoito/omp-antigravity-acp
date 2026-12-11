@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/omp-antigravity-acp/omp-antigravity-acp/config.schema.json",
+  "title": "omp-antigravity-acp configuration",
+  "description": "Global file: ~/.omp/agent/antigravity-acp/config.json. Project file: <project>/.omp/antigravity-acp.json (may only narrow behaviour: keys marked global-only are rejected there, mode is limited to default|plan, sandbox can be enabled but not disabled). Validated by src/config/schema.ts; unknown keys are errors.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "agyPath": {
+      "description": "Global only. Absolute path to the agy executable. Default: first `agy` on PATH. Never downloaded or replaced.",
+      "type": "string",
+      "pattern": "^/"
+    },
+    "agyArgs": {
+      "description": "Global only. Extra `agy acp` arguments (e.g. [\"--add-dir\", \"/path\"]). Credential, data-directory, endpoint, login and permission-skipping flags are rejected.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "dangerouslySkipPermissions": {
+      "description": "Global only. Pass --dangerously-skip-permissions to agy (Google: only in sandboxed or disposable environments).",
+      "type": "boolean",
+      "default": false
+    },
+    "sandbox": {
+      "description": "Pass --sandbox (terminal restrictions). A project file may enable it but not disable it.",
+      "type": "boolean",
+      "default": false
+    },
+    "disableAutoUpdate": {
+      "description": "Global only. Set AGY_CLI_DISABLE_AUTO_UPDATE=1 for the runtime so it cannot replace itself mid-session.",
+      "type": "boolean",
+      "default": true
+    },
+    "mode": {
+      "description": "Antigravity session mode applied to new and restored sessions (values come from the runtime: default, accept-edits, auto, plan with agy 1.5.29). Project files: default or plan only.",
+      "type": "string"
+    },
+    "toolRendering": {
+      "description": "How Antigravity's own tool calls appear: native OMP tool cards (calls are marked as already executed by Antigravity, so OMP never runs them), or hidden.",
+      "enum": [
+        "native",
+        "hidden"
+      ],
+      "default": "native"
+    },
+    "restoreSessions": {
+      "description": "Continue the Antigravity conversation behind an OMP session after restarts (session/resume or session/load).",
+      "type": "boolean",
+      "default": true
+    },
+    "discoverOnStartup": {
+      "description": "Discover models in the background at OMP startup when no roster is cached or the installed agy version differs from the cached roster's (starts agy acp, which contacts Google like agy does).",
+      "type": "boolean",
+      "default": true
+    },
+    "timeouts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "startupMs": {
+          "description": "Spawn + initialize.",
+          "type": "number",
+          "minimum": 0,
+          "default": 60000
+        },
+        "requestMs": {
+          "description": "Each non-prompt request.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30000
+        },
+        "firstEventMs": {
+          "description": "First output (message, thought, tool, plan) after a prompt. 0 = no limit.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0
+        },
+        "inactivityMs": {
+          "description": "Silence between updates while the runtime process is alive (paused during permission dialogs). 0 = no limit.",
+          "type": "number",
+          "minimum": 0,
+          "default": 900000
+        },
+        "turnMs": {
+          "description": "Whole turn. 0 = no limit.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0
+        },
+        "cancelGraceMs": {
+          "description": "Wait for stopReason cancelled after session/cancel.",
+          "type": "number",
+          "minimum": 0,
+          "default": 10000
+        },
+        "quietNoticeMs": {
+          "description": "Silence after which the status line says the runtime is quiet but alive. 0 = never.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30000
+        }
+      }
+    },
+    "maxProcesses": {
+      "description": "Global only. Maximum concurrent agy acp processes (one per project).",
+      "type": "integer",
+      "minimum": 1,
+      "default": 4
+    },
+    "idleShutdownMs": {
+      "description": "Stop a runtime with no running turn after this long. 0 = never.",
+      "type": "number",
+      "minimum": 0,
+      "default": 600000
+    },
+    "maxFrameBytes": {
+      "description": "Global only. Largest accepted JSON-RPC frame from the runtime.",
+      "type": "integer",
+      "minimum": 65536,
+      "default": 33554432
+    },
+    "envDeny": {
+      "description": "Global only. Environment variable names never forwarded to the runtime (PI_* and OMP_* are never forwarded).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "diagnostics": {
+      "description": "Global only. Opt-in JSONL protocol log under ~/.omp/agent/antigravity-acp/logs (0600). No telemetry.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocolLog": {
+          "type": "boolean",
+          "default": false
+        },
+        "categories": {
+          "description": "protocol: methods, ids, sizes, config and usage payloads. content: prompts, replies, thoughts, titles. tools: tool titles, arguments, outputs. stderr: runtime stderr lines. Secret-shaped strings are always redacted.",
+          "type": "array",
+          "items": {
+            "enum": [
+              "protocol",
+              "content",
+              "tools",
+              "stderr"
+            ]
+          },
+          "default": [
+            "protocol"
+          ]
+        }
+      }
+    }
+  }
+}

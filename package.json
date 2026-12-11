@@ -1,0 +1,72 @@
+{
+  "name": "omp-antigravity-acp",
+  "version": "0.1.0",
+  "description": "Oh My Pi extension that runs the official Antigravity CLI (agy acp) as the agent runtime over the Agent Client Protocol",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "omp-extension",
+    "antigravity",
+    "agy",
+    "acp",
+    "agent-client-protocol",
+    "gemini"
+  ],
+  "files": [
+    "src",
+    "config.schema.json",
+    "README.md",
+    "LICENSE",
+    "docs",
+    "examples"
+  ],
+  "omp": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test tests/unit tests/integration",
+    "test:live": "AGY_LIVE=1 bun test tests/live --timeout 600000",
+    "pack:dry": "npm pack --dry-run",
+    "hooks": "git config core.hooksPath .githooks"
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-ai": "19.5.1",
+    "@oh-my-pi/pi-coding-agent": "19.5.1",
+    "@oh-my-pi/pi-natives": "19.5.1"
+  },
+  "peerDependenciesMeta": {
+    "@oh-my-pi/pi-ai": {
+      "optional": true
+    },
+    "@oh-my-pi/pi-coding-agent": {
+      "optional": true
+    },
+    "@oh-my-pi/pi-natives": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "5.9.3",
+    "@oh-my-pi/pi-ai": "19.5.1",
+    "@oh-my-pi/pi-coding-agent": "19.5.1",
+    "@oh-my-pi/pi-natives": "19.5.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/b1scoito/omp-antigravity-acp.git"
+  },
+  "homepage": "https://github.com/b1scoito/omp-antigravity-acp#readme",
+  "bugs": {
+    "url": "https://github.com/b1scoito/omp-antigravity-acp/issues"
+  },
+  "author": "b1scoito"
+}

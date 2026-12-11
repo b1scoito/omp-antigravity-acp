@@ -1,0 +1,243 @@
+/**
+ * Builds one OMP assistant message from an Antigravity turn, the way OMP's own providers do: text
+ * and thinking deltas in arrival order, Antigravity's tool calls as native tool-call blocks (marked
+ * as already executed, with their results handed to OMP), usage, then exactly one terminal `done` or
+ * `error` event. Nothing is written into the transcript that the model did not produce.
+ */
+
+import type { Api, AssistantMessage, AssistantMessageEvent, Model, ToolCall, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import { Flag } from "@oh-my-pi/pi-ai/error";
+import type { AgyError } from "../acp/errors.ts";
+import type { PromptUsage } from "../acp/types.ts";
+import type { ToolRendering } from "../config/schema.ts";
+import type { AgyPayload } from "../sessions/manager.ts";
+import type { ToolEvent, TurnSink } from "../sessions/turn.ts";
+import { type AskQuestion, askQuestionsOf, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
+
+/** The part of AssistantMessageEventStream this writer uses (keeps tests free of the host bundle). */
+export interface EventSink {
+	push(event: AssistantMessageEvent): void;
+}
+
+export interface WriterOptions {
+	toolRendering: ToolRendering;
+	/**
+	 * OMP's marker for tool calls a provider already executed (`kCursorExecResolved`); OMP's agent
+	 * loop never runs a call carrying it. Without it tool calls are not shown at all, since an
+	 * unmarked call would be executed by OMP a second time.
+	 */
+	executedMarker: symbol | undefined;
+	/** Where results of executed calls go (`SimpleStreamOptions.cursorOnToolResult`, or an agent transcript). */
+	onToolResult: ((result: ToolResultMessage) => unknown) | undefined;
+	/** Settles the call's card in the host UI as soon as its result is known (see `liveToolSettler`). */
+	onToolSettled?: ((result: ToolResultMessage) => void) | undefined;
+	/** Transient progress text for the host spinner. */
+	onStatus(text: string | undefined): void;
+}
+
+export function emptyUsage(): Usage {
+	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+}
+
+export class MessageWriter implements TurnSink {
+	readonly output: AssistantMessage;
+	readonly #stream: EventSink;
+	readonly #options: WriterOptions;
+	#open: { kind: "text" | "thinking"; index: number; messageId: string | undefined } | undefined;
+	/** Shown tool calls still waiting for their result: id → OMP tool name. */
+	readonly #pendingTools = new Map<string, string>();
+	/** Every call shown in this message; each is shown and answered once. */
+	readonly #shownTools = new Set<string>();
+	/** Commands of shown `bash` calls still running, by call id. */
+	readonly #commands = new Map<string, string>();
+	/** Open Antigravity questions (`ask` calls) by call id. */
+	readonly #asks = new Map<string, AskQuestion[]>();
+	/**
+	 * Text after a question, held back: Antigravity repeats an `ask_question` as text because it
+	 * cannot ask over ACP. Dropped when OMP asks the question natively, shown otherwise.
+	 */
+	#heldText: string[] = [];
+	#finished = false;
+
+	constructor(model: Pick<Model<Api>, "id" | "provider" | "api">, stream: EventSink, options: WriterOptions) {
+		this.#stream = stream;
+		this.#options = options;
+		this.output = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: emptyUsage(),
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: this.output });
+	}
+
+	get finished(): boolean {
+		return this.#finished;
+	}
+
+	text(delta: string, messageId: string | undefined): void {
+		if (this.#asks.size > 0 && !this.#finished) {
+			this.#heldText.push(delta);
+			return;
+		}
+		this.#append("text", delta, messageId);
+	}
+
+	/** Questions Antigravity asked in this turn that have no answer yet. */
+	get openQuestions(): Array<{ id: string; questions: AskQuestion[] }> {
+		return [...this.#asks].map(([id, questions]) => ({ id, questions }));
+	}
+
+	/** Answer the open questions (undefined: not answered here) and release or drop the held text. */
+	answerQuestions(answer: (id: string) => ToolResultMessage): void {
+		const answered = this.#asks.size > 0;
+		for (const id of this.#asks.keys()) {
+			this.#pendingTools.delete(id);
+			this.#deliver(answer(id));
+		}
+		this.#asks.clear();
+		if (answered) this.#heldText = [];
+	}
+
+	#releaseHeldText(): void {
+		const held = this.#heldText.join("");
+		this.#heldText = [];
+		if (held) this.#append("text", held, undefined);
+	}
+
+	thinking(delta: string, messageId: string | undefined): void {
+		this.#append("thinking", delta, messageId);
+	}
+
+	status(text: string | undefined): void {
+		this.#options.onStatus(text);
+	}
+
+	tool(event: ToolEvent): void {
+		const { executedMarker, onToolResult, toolRendering } = this.#options;
+		if (this.#finished || toolRendering === "hidden" || !executedMarker || !onToolResult) return;
+		if (event.phase === "start") {
+			// Antigravity re-reports a call in a later turn (e.g. its question after the answer).
+			if (this.#shownTools.has(event.id)) return;
+			this.#shownTools.add(event.id);
+			this.#close();
+			const mapped = toOmpToolCall(event);
+			const call: ToolCall = { type: "toolCall", id: event.id, name: mapped.name, arguments: mapped.arguments };
+			(call as ToolCall & Record<symbol, true>)[executedMarker] = true;
+			this.output.content.push(call);
+			const contentIndex = this.output.content.length - 1;
+			this.#pendingTools.set(event.id, mapped.name);
+			if (mapped.name === "bash" && typeof mapped.arguments.command === "string") this.#commands.set(event.id, mapped.arguments.command);
+			const questions = askQuestionsOf(event);
+			if (questions) this.#asks.set(event.id, questions);
+			this.#stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
+			this.#stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(mapped.arguments), partial: this.output });
+			this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
+			return;
+		}
+		const toolName = this.#pendingTools.get(event.id);
+		if (toolName === undefined) return;
+		this.#pendingTools.delete(event.id);
+		this.#asks.delete(event.id);
+		this.#commands.delete(event.id);
+		// A task check reports on the newest command still running (Antigravity's background tasks).
+		this.#deliver(toOmpToolResult(event, toolName, [...this.#commands.values()]));
+	}
+
+	#deliver(result: ToolResultMessage): void {
+		this.#options.onToolResult?.(result);
+		this.#options.onToolSettled?.(result);
+	}
+
+	#append(kind: "text" | "thinking", delta: string, messageId: string | undefined): void {
+		if (!delta || this.#finished) return;
+		const open = this.#open;
+		// A new Antigravity message (messageId change) inside the same kind continues the block with a
+		// paragraph break, so separate steps do not run together.
+		if (open && open.kind === kind) {
+			if (messageId !== open.messageId) delta = `\n\n${delta.replace(/^\n+/, "")}`;
+			open.messageId = messageId;
+			this.#delta(open.index, kind, delta);
+			return;
+		}
+		this.#close();
+		if (kind === "text") this.output.content.push({ type: "text", text: "" });
+		else this.output.content.push({ type: "thinking", thinking: "" });
+		const index = this.output.content.length - 1;
+		this.#open = { kind, index, messageId };
+		this.#stream.push({ type: kind === "text" ? "text_start" : "thinking_start", contentIndex: index, partial: this.output });
+		this.#delta(index, kind, delta.replace(/^\n+/, ""));
+	}
+
+	#delta(index: number, kind: "text" | "thinking", delta: string): void {
+		const block = this.output.content[index];
+		if (kind === "text" && block?.type === "text") block.text += delta;
+		else if (kind === "thinking" && block?.type === "thinking") block.thinking += delta;
+		else return;
+		this.#stream.push({ type: kind === "text" ? "text_delta" : "thinking_delta", contentIndex: index, delta, partial: this.output });
+	}
+
+	#close(): void {
+		const open = this.#open;
+		if (!open) return;
+		this.#open = undefined;
+		const block = this.output.content[open.index];
+		if (block?.type === "text") this.#stream.push({ type: "text_end", contentIndex: open.index, content: block.text, partial: this.output });
+		else if (block?.type === "thinking") this.#stream.push({ type: "thinking_end", contentIndex: open.index, content: block.thinking, partial: this.output });
+	}
+
+	/** Every shown call gets exactly one result, or OMP drops the pair when it rebuilds the session. */
+	#settleTools(): void {
+		this.#releaseHeldText();
+		this.#close();
+		for (const [id, toolName] of this.#pendingTools) this.#deliver(unfinishedToolResult(id, toolName));
+		this.#commands.clear();
+		this.#pendingTools.clear();
+		this.#asks.clear();
+	}
+
+	/** Adds one Antigravity turn's usage (a reply can span several turns, e.g. after a question). */
+	addUsage(turn: PromptUsage | undefined, context: { used: number; size: number } | undefined): void {
+		const usage = this.output.usage;
+		if (turn) {
+			usage.input += turn.inputTokens ?? 0;
+			usage.output += turn.outputTokens ?? 0;
+			usage.cacheRead += turn.cachedReadTokens ?? 0;
+			usage.cacheWrite += turn.cachedWriteTokens ?? 0;
+			if (turn.thoughtTokens !== undefined) usage.reasoningTokens = (usage.reasoningTokens ?? 0) + turn.thoughtTokens;
+		}
+		if (context) usage.contextTokens = context.used;
+		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		// Subscription usage through the official runtime: no per-token price is known, cost stays 0.
+	}
+
+	finish(payload: AgyPayload | undefined): void {
+		if (this.#finished) return;
+		this.#settleTools();
+		this.#close();
+		this.#finished = true;
+		this.output.stopReason = "stop";
+		// ProviderPayload is a closed union in pi-ai; consumers ignore payload types they do not own.
+		if (payload) this.output.providerPayload = payload as unknown as AssistantMessage["providerPayload"];
+		this.#stream.push({ type: "done", reason: "stop", message: this.output });
+	}
+
+	/** Fail like any OMP provider: OMP shows the error; partial output and executed tools stay. */
+	fail(error: AgyError, payload: AgyPayload | undefined, aborted: boolean): void {
+		if (this.#finished) return;
+		this.#settleTools();
+		this.#close();
+		this.#finished = true;
+		this.output.stopReason = aborted ? "aborted" : "error";
+		this.output.errorMessage = error.message;
+		// Antigravity already retried these itself (up to ~7 minutes): OMP must not replay them on the
+		// same model (it may still walk a fallback chain the user configured).
+		if (error.kind === "rate-limited" || error.kind === "inactivity-timeout") this.output.errorId = Flag.RetriesExhausted;
+		if (payload) this.output.providerPayload = payload as unknown as AssistantMessage["providerPayload"];
+		this.#stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: this.output });
+	}
+}

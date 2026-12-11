@@ -1,0 +1,226 @@
+/**
+ * What an OMP turn hands to Antigravity.
+ *
+ * Antigravity keeps its own conversation, so a turn normally sends only the new input at the end of
+ * the OMP context (user messages, and OMP's own follow-ups such as todo reminders). When the
+ * Antigravity conversation has not seen part of the OMP branch — a session that started on other
+ * models, a switch back after other models answered, a branch whose Antigravity conversation was
+ * lost — that part is handed over once as a transcript block in front of the new input, so the
+ * conversation continues seamlessly. OMP's system prompt and tool definitions are never sent.
+ */
+
+import { createHash } from "node:crypto";
+import type { Context, Message } from "@oh-my-pi/pi-ai";
+import { AgyError } from "../acp/errors.ts";
+import type { ContentBlock } from "../acp/types.ts";
+import { type AgyPayload, isAgyPayload } from "../sessions/manager.ts";
+import { PROVIDER_ID } from "./ids.ts";
+
+export interface TurnInput {
+	/** The new input: trailing user and OMP follow-up messages. */
+	blocks: ContentBlock[];
+	/** Stable key of the OMP messages being sent. */
+	key: string;
+	/** Newest Antigravity payload on this branch, if any. */
+	payload: AgyPayload | undefined;
+	/** Index in `context.messages` where the new input starts. */
+	start: number;
+	/** Index of the first message after the newest Antigravity payload (0 when none). */
+	since: number;
+}
+
+/**
+ * OMP prepends its date/cwd `<system-reminder>` to the first user turn as a separate part;
+ * Antigravity has its own workspace and date context.
+ */
+const DATE_CWD_REMINDER = /^\s*<system-reminder>\s*Today: [\s\S]*<\/system-reminder>\s*$/;
+/** OMP wraps a message typed during a turn in a steering notice addressed to its own model. */
+const STEERING_ENVELOPE = /^\s*<system-notice>\s*User interjection during work:[\s\S]*?<\/system-notice>\s*\n?/;
+/** OMP's compaction summary as it reaches providers: a fixed preamble around `<summary>`. */
+const COMPACTION_SUMMARY = /<summary>\n?([\s\S]*?)\n?<\/summary>/;
+
+function userText(text: string): string | undefined {
+	if (DATE_CWD_REMINDER.test(text)) return undefined;
+	const stripped = text.replace(STEERING_ENVELOPE, "");
+	return stripped.length > 0 ? stripped : undefined;
+}
+
+export function extractInput(context: Context, imagesSupported: boolean): TurnInput {
+	const messages = context.messages;
+	let start = messages.length;
+	while (start > 0) {
+		const message = messages[start - 1];
+		if (!message || message.role === "assistant" || message.role === "toolResult") break;
+		start--;
+	}
+	if (start === messages.length) {
+		throw new AgyError(
+			"replay-refused",
+			"There is no new message to send to Antigravity: it keeps its own conversation, so a continuation without new input is not replayed.",
+		);
+	}
+	const trailing = messages.slice(start);
+	const blocks: ContentBlock[] = [];
+	for (const message of trailing) {
+		if (message.role === "developer") {
+			const text = typeof message.content === "string" ? message.content : message.content.flatMap(p => (p.type === "text" ? [p.text] : [])).join("\n");
+			if (text.trim()) blocks.push({ type: "text", text });
+			continue;
+		}
+		if (message.role !== "user") continue;
+		if (typeof message.content === "string") {
+			const text = userText(message.content);
+			if (text) blocks.push({ type: "text", text });
+			continue;
+		}
+		for (const part of message.content) {
+			if (part.type === "text") {
+				const text = userText(part.text);
+				if (text) blocks.push({ type: "text", text });
+			} else if (part.type === "image") {
+				if (!imagesSupported) {
+					throw new AgyError("protocol", "This Antigravity runtime does not accept images in prompts (promptCapabilities.image is false)");
+				}
+				blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+			}
+		}
+	}
+
+	let payload: AgyPayload | undefined;
+	let since = 0;
+	for (let i = start - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message?.role === "assistant" && isAgyPayload(message.providerPayload)) {
+			payload = message.providerPayload;
+			since = i + 1;
+			break;
+		}
+	}
+
+	const key = createHash("sha256")
+		.update(JSON.stringify(trailing.map(m => [m.role, m.timestamp, m.content])))
+		.digest("hex")
+		.slice(0, 32);
+	return { blocks, key, payload, start, since };
+}
+
+/**
+ * Messages in `[from, to)` that Antigravity's conversation has not seen: everything except
+ * exchanges answered by this provider (an interrupted Antigravity turn kept without its payload).
+ */
+export function unseenMessages(messages: readonly Message[], from: number, to: number): Message[] {
+	const out: Message[] = [];
+	let pending: Message[] = [];
+	let assistantIncluded = false;
+	for (let i = from; i < to; i++) {
+		const message = messages[i];
+		if (!message) continue;
+		if (message.role === "assistant") {
+			// An Antigravity reply without payload that failed was never delivered (e.g. sign-in failed).
+			assistantIncluded = message.provider !== PROVIDER_ID || (message.stopReason === "error" && !isAgyPayload(message.providerPayload));
+			if (assistantIncluded) out.push(...pending, message);
+			pending = [];
+		} else if (message.role === "toolResult") {
+			// Results belong to the preceding assistant message; Antigravity's own calls are seen.
+			if (assistantIncluded) out.push(message);
+		} else {
+			pending.push(message);
+		}
+	}
+	return [...out, ...pending];
+}
+
+/**
+ * The branch before Antigravity conversation `agySessionId` took its first turn on it (the whole
+ * branch up to `to` when it has none here, e.g. an attached conversation).
+ */
+export function historyBefore(messages: readonly Message[], to: number, agySessionId: string): Message[] {
+	let first = -1;
+	for (let i = 0; i < to; i++) {
+		const message = messages[i];
+		const payload: unknown = message?.role === "assistant" ? message.providerPayload : undefined;
+		if (isAgyPayload(payload) && payload.sessionId === agySessionId) {
+			first = i;
+			break;
+		}
+	}
+	if (first < 0) return messages.slice(0, to);
+	// That turn's own input (user and OMP messages right before it) was delivered with it.
+	let start = first;
+	while (start > 0) {
+		const role = messages[start - 1]?.role;
+		if (role === "assistant" || role === "toolResult") break;
+		start--;
+	}
+	return messages.slice(0, start);
+}
+
+const HANDOFF_MAX_CHARS = 120_000;
+const TOOL_ARGS_MAX = 600;
+const TOOL_RESULT_MAX = 2_000;
+const TEXT_MAX = 12_000;
+
+function clip(text: string, max: number): string {
+	return text.length > max ? `${text.slice(0, max)}… [${text.length - max} more characters]` : text;
+}
+
+function renderMessage(message: Message): string | undefined {
+	switch (message.role) {
+		case "user": {
+			if (message.synthetic) return undefined;
+			const parts = typeof message.content === "string" ? [message.content] : message.content.map(p => (p.type === "text" ? p.text : "[image]"));
+			let text = parts.map(p => userText(p) ?? "").filter(Boolean).join("\n");
+			const summary = message.attribution === "agent" ? COMPACTION_SUMMARY.exec(text) : null;
+			if (summary?.[1]) return `### Summary of the earlier conversation\n${clip(summary[1].trim(), TEXT_MAX * 2)}`;
+			text = text.trim();
+			return text ? `### User\n${clip(text, TEXT_MAX)}` : undefined;
+		}
+		case "assistant": {
+			// This extension's own failed replies carry only the failure; the user turn before them is kept.
+			if (message.provider === PROVIDER_ID && message.stopReason === "error") return undefined;
+			const lines: string[] = [];
+			for (const block of message.content) {
+				if (block.type === "text" && block.text.trim()) lines.push(clip(block.text.trim(), TEXT_MAX));
+				else if (block.type === "toolCall") lines.push(`[tool call ${block.name}] ${clip(JSON.stringify(block.arguments), TOOL_ARGS_MAX)}`);
+			}
+			if (message.stopReason === "error" && message.errorMessage && message.provider !== PROVIDER_ID) {
+				lines.push(`[request failed: ${clip(message.errorMessage, 300)}]`);
+			}
+			return lines.length ? `### Assistant (${message.model})\n${lines.join("\n")}` : undefined;
+		}
+		case "toolResult": {
+			const text = message.content.map(p => (p.type === "text" ? p.text : "[image]")).join("\n").trim();
+			return `[tool result ${message.toolName}${message.isError ? ", error" : ""}] ${clip(text || "(no output)", TOOL_RESULT_MAX)}`;
+		}
+		default:
+			// Developer turns are OMP's instructions to its own model at the time; not conversation.
+			return undefined;
+	}
+}
+
+/** One text block carrying `messages` as history, newest kept when over budget; undefined if empty. */
+export function buildHandoff(messages: readonly Message[]): ContentBlock | undefined {
+	const rendered = messages.map(renderMessage).filter((m): m is string => m !== undefined);
+	if (rendered.length === 0) return undefined;
+	const kept: string[] = [];
+	let size = 0;
+	for (let i = rendered.length - 1; i >= 0; i--) {
+		const entry = rendered[i] ?? "";
+		if (size + entry.length > HANDOFF_MAX_CHARS && kept.length > 0) {
+			kept.unshift(`[${i + 1} earlier message(s) omitted]`);
+			break;
+		}
+		kept.unshift(entry);
+		size += entry.length;
+	}
+	return {
+		type: "text",
+		text: [
+			"<conversation_history>",
+			"This conversation continues one held in Oh My Pi before you joined (partly with other models). It is context, not a request: tool calls listed here already ran; do not repeat them. The new message follows after this block.",
+			"",
+			kept.join("\n\n"),
+			"</conversation_history>",
+		].join("\n"),
+	};
+}

@@ -1,0 +1,54 @@
+name: Bug report
+description: Something does not work as described.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select agy/gemini-4-neon in /model
+        2. Send "..."
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: omp
+    attributes:
+      label: OMP version
+      description: Output of `omp --version`.
+    validations:
+      required: true
+  - type: input
+    id: agy
+    attributes:
+      label: Antigravity CLI version
+      description: Output of `agy --version`.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15 arm64, Ubuntu 24.04 x64, ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Doctor report
+      description: Run `/antigravity doctor` and paste `~/.omp/agent/antigravity-acp/doctor.md`. It contains paths and model names, no credentials.
+      render: markdown
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from the protocol log or `~/.gemini/antigravity-cli/log/`. Remove anything private.
+      render: text

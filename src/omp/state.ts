@@ -1,0 +1,34 @@
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { AgyErrorRecord } from "../acp/errors.ts";
+import type { LoadedConfig } from "../config/schema.ts";
+import type { DiagnosticSink } from "../diagnostics/logger.ts";
+import type { RosterStore } from "../models/store.ts";
+import type { CliModel } from "../runtime/binary.ts";
+import type { SessionManager } from "../sessions/manager.ts";
+
+/** Process-wide extension state shared by every OMP session the factory is bound to. */
+export interface ExtensionState {
+	readonly pluginVersion: string;
+	readonly ompVersion: string;
+	readonly manager: SessionManager;
+	readonly roster: RosterStore;
+	readonly diagnostics: DiagnosticSink;
+	readonly protocolLogPath: string | undefined;
+	/** Extension state directory (roster, session heads, reports). */
+	readonly stateDir: string;
+	lastError: AgyErrorRecord | undefined;
+	/** Latest UI context per OMP session id. */
+	readonly contexts: Map<string, ExtensionContext>;
+	cliModels: { at: string; models: CliModel[]; error?: string } | undefined;
+	/** Background discovery started at OMP startup (once per process). */
+	startupDiscovery: Promise<void> | undefined;
+	loadConfig(cwd: string): LoadedConfig;
+}
+
+export function sessionIdOf(ctx: ExtensionContext): string | undefined {
+	try {
+		return ctx.sessionManager.getSessionId();
+	} catch {
+		return undefined;
+	}
+}
