@@ -500,11 +500,15 @@ describe("MessageWriter", () => {
 		const plan = { id: "p", title: "plan", name: "update_steps", rawInput: { steps: [{ title: "Build", status: "in_progress" }, { title: "Ship", status: "pending" }] }, paths: [] };
 		w.tool({ ...plan, phase: "start", status: "in_progress" });
 		w.tool({ ...plan, phase: "end", status: "completed" });
+		// A plan Antigravity's own validation rejected only ends its card.
+		const rejected = { ...plan, id: "r", rawInput: { steps: Array.from({ length: 13 }, (_, i) => ({ title: `Step ${i}`, status: "pending" })) } };
+		w.tool({ ...rejected, phase: "start", status: "in_progress" });
+		w.tool({ ...rejected, phase: "end", status: "failed" });
 		await Bun.sleep(0);
-		expect(settled).toEqual(["b"]);
+		expect(settled).toEqual(["b", "r"]);
 		expect(synced).toEqual([[{ todos: [{ content: "Build", status: "in_progress" }, { content: "Ship", status: "pending" }], merged: false }, "p"]]);
-		// Both results are still recorded for the transcript.
-		expect(results.map(r => r.toolCallId)).toEqual(["b", "p"]);
+		// Every result is still recorded for the transcript.
+		expect(results.map(r => r.toolCallId)).toEqual(["b", "p", "r"]);
 	});
 
 	test("tool calls are not shown when hidden or when the host has no executed marker", () => {

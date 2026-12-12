@@ -160,7 +160,8 @@ export class MessageWriter implements TurnSink {
 		// A task check reports on the newest command still running (Antigravity's background tasks).
 		const result = toOmpToolResult(event, toolName, [...this.#commands.values()]);
 		const steps = stepsOf(event);
-		if (steps && this.#options.live) {
+		// A plan Antigravity rejected (e.g. over its 12-step limit) never touches the session's list.
+		if (steps && this.#options.live && event.status === "completed") {
 			this.#options.onToolResult?.(result);
 			this.#options.live.todos(steps, result);
 			return;
