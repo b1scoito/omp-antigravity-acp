@@ -189,11 +189,9 @@ describe("replies across one Antigravity turn", () => {
 		const pending = runReply(deps, [first]);
 		// Nothing to steer before the reply streams; then the typed text goes straight in.
 		expect(steerReply(deps.h.manager, "omp-2", [{ type: "text", text: "use tabs" }])).toBe(false);
-		let steered = false;
-		for (let i = 0; i < 100 && !steered; i++) {
-			await Bun.sleep(20);
-			steered = steerReply(deps.h.manager, "omp-1", [{ type: "text", text: "use tabs" }]);
-		}
+		// Typed once Antigravity has started answering.
+		for (let i = 0; i < 250 && !deps.h.manager.session("omp-1")?.turn?.lastMessageId; i++) await Bun.sleep(20);
+		const steered = steerReply(deps.h.manager, "omp-1", [{ type: "text", text: "use tabs" }]);
 		expect(steered).toBe(true);
 		const one = await pending;
 		expect(textOf(one.message)).toBe("Working on it.");
