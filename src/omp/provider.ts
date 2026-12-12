@@ -36,8 +36,14 @@ const DEFAULT_MAX_TOKENS = 65_536;
 
 type ThinkingConfig = NonNullable<ProviderModelConfig["thinking"]>;
 
-/** OMP model list from the roster: offered, not rejected. Reasoning efforts are the runtime's levels that OMP can name. */
-export function providerModels(roster: Roster | undefined, imagesSupported: boolean): ProviderModelConfig[] {
+type ModelCost = ProviderModelConfig["cost"];
+const UNPRICED: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+/**
+ * OMP model list from the roster: offered, not rejected. Reasoning efforts are the runtime's levels that OMP can name.
+ * `listPrice`: the model's pay-as-you-go price, which OMP shows plan usage at (unknown models stay unpriced).
+ */
+export function providerModels(roster: Roster | undefined, imagesSupported: boolean, listPrice: (id: string) => ModelCost | undefined = () => undefined): ProviderModelConfig[] {
 	if (!roster || roster.source !== "config-options") return [];
 	const fallbackWindow = roster.models.find(m => m.contextWindow)?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 	return roster.models
@@ -49,7 +55,7 @@ export function providerModels(roster: Roster | undefined, imagesSupported: bool
 				name: `${model.name}${model.selectable === "unprobed" ? " (unverified)" : ""}`,
 				reasoning: efforts.length > 0,
 				input: imagesSupported ? ["text", "image"] : ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				cost: listPrice(model.id) ?? UNPRICED,
 				contextWindow: model.contextWindow ?? fallbackWindow,
 				maxTokens: DEFAULT_MAX_TOKENS,
 			};
@@ -160,12 +166,15 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 			onStatus: text => ctx?.ui.setWorkingMessage(text),
 		});
 
-		/** Await the turn's end, or end this reply where the turn moves on to the next one (undefined). */
+		/**
+		 * Await the turn's end, or end this reply where the turn moves on to the next one (undefined).
+		 * A reply only ends early once it shows something: OMP fails and retries an empty reply.
+		 */
 		const drive = async (session: LiveSession, run: TurnRun, held: BackgroundWait | undefined, agyConfig: AgyConfig): Promise<TurnOutcome | undefined> => {
 			const stop = new AbortController();
 			const split = Promise.withResolvers<{ steer?: ContentBlock[] }>();
 			const live = () => session.turn === run.turn && (run.turn.phase === "generating" || run.turn.phase === "tool-running");
-			const steerNow = (blocks: ContentBlock[]): boolean => {
+			const deliver = (blocks: ContentBlock[]): boolean => {
 				if (!live() || writer.openQuestions.length > 0) return false;
 				try {
 					run.turn.steer(blocks);
@@ -175,27 +184,45 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				split.resolve({ steer: blocks });
 				return true;
 			};
+			/** Typed before the reply shows anything: sent once it does, so the reply never ends empty. */
+			let early: ContentBlock[] = [];
+			const steerNow = (blocks: ContentBlock[]): boolean => {
+				if (!live() || writer.openQuestions.length > 0) return false;
+				if (writer.hasOutput) return deliver(blocks);
+				if (early.length === 0) {
+					void writer.shown.then(() => {
+						// Not sent when the turn ended first: OMP's own copy of the message is the next input.
+						if (early.length > 0) deliver(early);
+						early = [];
+					});
+				}
+				early = [...early, ...blocks];
+				return true;
+			};
 			steerable.set(session.ompSessionId, steerNow);
-			const timer = setInterval(() => {
-				const after = agyConfig.timeouts.backgroundAfterMs;
-				if (after <= 0 || !ctx?.startAsyncJob || !live() || writer.openQuestions.length > 0) return;
-				if (run.turn.waitingOn() && run.turn.quietMs >= after) split.resolve({});
-			}, Math.min(WAIT_POLL_MS, Math.max(25, agyConfig.timeouts.backgroundAfterMs / 4)));
-			timer.unref?.();
+			const after = agyConfig.timeouts.backgroundAfterMs;
+			const timer =
+				after > 0 && ctx?.startAsyncJob
+					? setInterval(() => {
+							if (!live() || writer.openQuestions.length > 0 || !writer.hasOutput) return;
+							if (run.turn.waitingOn() && run.turn.quietMs >= after) split.resolve({});
+						}, Math.min(WAIT_POLL_MS, Math.max(25, after / 4)))
+					: undefined;
+			timer?.unref?.();
 			const steering = options?.liveSteering;
 			if (steering) {
 				void (async () => {
 					while (!stop.signal.aborted) {
 						await steering.wait(stop.signal);
 						if (stop.signal.aborted) return;
-						if (!live() || writer.openQuestions.length > 0) {
-							await Bun.sleep(WAIT_POLL_MS);
+						if (!live() || writer.openQuestions.length > 0 || !writer.hasOutput) {
+							await (writer.hasOutput ? Bun.sleep(WAIT_POLL_MS) : Promise.race([Bun.sleep(WAIT_POLL_MS), writer.shown]));
 							continue;
 						}
 						const claim = await steering.claim(stop.signal).catch(() => undefined);
 						if (!claim) continue;
 						const blocks = claim.messages.flatMap(message => userBlocks(message, false)).filter(block => !isJobNotice(block));
-						if (blocks.length === 0 || !steerNow(blocks)) {
+						if (blocks.length === 0 || !deliver(blocks)) {
 							claim.reject();
 							continue;
 						}
@@ -219,7 +246,9 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 						const unobserve = run.turn.observe(activity => created.activity(activity));
 						void run.done.then(result => {
 							unobserve();
-							created.finished(result.outcome === "completed" ? "Antigravity finished its turn." : `Antigravity's turn ended (${result.outcome}).`);
+							// A wake-up with nothing to show would be an empty reply: the jobs then end quietly.
+							const quiet = result.outcome === "completed" && !detached.get(session.ompSessionId)?.buffer.hasOutput;
+							created.finished(quiet ? undefined : result.outcome === "completed" ? "Antigravity finished its turn." : `Antigravity's turn ended (${result.outcome}).`);
 							// Nothing left to show for a cancelled turn nobody is waiting on.
 							if (result.outcome === "cancelled" && detached.get(session.ompSessionId)?.run === run) detached.delete(session.ompSessionId);
 						});

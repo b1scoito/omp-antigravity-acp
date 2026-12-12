@@ -1,6 +1,6 @@
 {
   "name": "omp-antigravity-acp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Oh My Pi extension that runs the official Antigravity CLI (agy acp) as the agent runtime over the Agent Client Protocol",
   "license": "MIT",
   "type": "module",
@@ -40,11 +40,15 @@
   },
   "peerDependencies": {
     "@oh-my-pi/pi-ai": "19.5.1",
+    "@oh-my-pi/pi-catalog": "19.5.1",
     "@oh-my-pi/pi-coding-agent": "19.5.1",
     "@oh-my-pi/pi-natives": "19.5.1"
   },
   "peerDependenciesMeta": {
     "@oh-my-pi/pi-ai": {
+      "optional": true
+    },
+    "@oh-my-pi/pi-catalog": {
       "optional": true
     },
     "@oh-my-pi/pi-coding-agent": {
@@ -58,6 +62,7 @@
     "@types/bun": "1.4.5",
     "typescript": "5.9.3",
     "@oh-my-pi/pi-ai": "19.5.1",
+    "@oh-my-pi/pi-catalog": "19.5.1",
     "@oh-my-pi/pi-coding-agent": "19.5.1",
     "@oh-my-pi/pi-natives": "19.5.1"
   },

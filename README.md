@@ -128,10 +128,14 @@ These calls run inside Antigravity. OMP displays them and never runs them itself
 - Rewinding, editing or forking the OMP branch forks the Antigravity conversation after the same
   turn (Antigravity's own per-turn fork), so it continues from exactly what the branch shows.
 - A message you type while Antigravity works goes into the running turn at once (Antigravity's
-  steering): the reply ends there, your message follows it, and the next reply continues the turn.
-- When Antigravity only waits on its own background work (long commands, CI watchers, subagents),
-  the reply ends after `timeouts.backgroundAfterMs` (30 s) and that work shows as OMP background
-  jobs. The composer is free meanwhile; when a job finishes, the next reply continues the turn.
+  steering): the reply ends there once it shows something, your message follows it, and the next
+  reply continues the turn.
+- While Antigravity waits on its own background work (long commands, CI watchers, subagents), the
+  reply stays open with the running calls in it, as when an OMP agent waits on its jobs. With
+  `timeouts.backgroundAfterMs` set, the reply instead ends after that much silence and the work
+  shows as OMP background jobs; when one finishes, the next reply continues the turn.
+- Usage is priced at the models' pay-as-you-go list prices from OMP's catalog, as OMP shows
+  subscription usage elsewhere; models OMP does not know stay unpriced.
 - Antigravity gets the MCP servers of OMP's own MCP configuration (`.omp/mcp.json`, your profile's
   `mcp.json`, root `mcp.json`), with OMP's enable/disable lists and `${VAR}` / `!command` values.
   Servers that use OMP-managed sign-in, `sse`, or a `cwd` are not forwarded (`/antigravity doctor`

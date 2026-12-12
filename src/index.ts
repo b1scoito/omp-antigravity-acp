@@ -14,6 +14,7 @@
 import * as PiAi from "@oh-my-pi/pi-ai";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { defaultAgentDir, globalConfigPath, loadConfig, projectConfigPath, stateDir } from "./config/schema.ts";
 import { type DiagnosticSink, JsonlDiagnosticSink, NULL_SINK } from "./diagnostics/logger.ts";
@@ -134,7 +135,9 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 	};
 
 	const register = () => {
-		pi.registerProvider(PROVIDER_ID, providerConfig(deps, providerModels(state.roster.roster, state.roster.roster?.images === true)));
+		// OMP's catalog prices the same Antigravity models (its `antigravity-cli` rows) at their API list prices.
+		const listPrice = (id: string) => getBundledModel("antigravity-cli", id)?.cost;
+		pi.registerProvider(PROVIDER_ID, providerConfig(deps, providerModels(state.roster.roster, state.roster.roster?.images === true, listPrice)));
 	};
 	register();
 	const unsubscribe = state.roster.onChange((_roster, reason) => {

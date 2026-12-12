@@ -7,6 +7,7 @@
 
 import type { Api, AssistantMessage, AssistantMessageEvent, Model, ToolCall, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { Flag } from "@oh-my-pi/pi-ai/error";
+import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { AgyError } from "../acp/errors.ts";
 import type { PromptUsage } from "../acp/types.ts";
 import type { ToolRendering } from "../config/schema.ts";
@@ -63,10 +64,16 @@ export class MessageWriter implements TurnSink {
 	#heldText: string[] = [];
 	#textTimer: Timer | undefined;
 	#finished = false;
+	/** Resolves once this message shows something (text or a tool call). */
+	readonly #shown = Promise.withResolvers<void>();
+	#hasOutput = false;
+	/** The model's list prices, which usage is priced at (OMP shows plan usage at list prices). */
+	readonly #cost: Model<Api>["cost"] | undefined;
 
-	constructor(model: Pick<Model<Api>, "id" | "provider" | "api">, stream: EventSink, options: WriterOptions) {
+	constructor(model: Pick<Model<Api>, "id" | "provider" | "api"> & Partial<Pick<Model<Api>, "cost">>, stream: EventSink, options: WriterOptions) {
 		this.#stream = stream;
 		this.#options = options;
+		this.#cost = model.cost;
 		this.output = {
 			role: "assistant",
 			content: [],
@@ -82,6 +89,22 @@ export class MessageWriter implements TurnSink {
 
 	get finished(): boolean {
 		return this.#finished;
+	}
+
+	/** This message shows text or a tool call: OMP fails a reply that ends without either. */
+	get hasOutput(): boolean {
+		return this.#hasOutput;
+	}
+
+	/** Resolves once {@link hasOutput}. */
+	get shown(): Promise<void> {
+		return this.#shown.promise;
+	}
+
+	#markOutput(): void {
+		if (this.#hasOutput) return;
+		this.#hasOutput = true;
+		this.#shown.resolve();
 	}
 
 	text(delta: string, messageId: string | undefined): void {
@@ -142,6 +165,7 @@ export class MessageWriter implements TurnSink {
 			this.#stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
 			this.#stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(mapped.arguments), partial: this.output });
 			this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
+			this.#markOutput();
 			return;
 		}
 		// A call from an earlier reply of the same turn (it ran in the background): shown here when it ends.
@@ -198,6 +222,7 @@ export class MessageWriter implements TurnSink {
 		const block = this.output.content[index];
 		if (kind === "text" && block?.type === "text") {
 			block.text += delta;
+			if (delta.trim()) this.#markOutput();
 			clearTimeout(this.#textTimer);
 			this.#textTimer = setTimeout(() => this.#endPausedText(), TEXT_SETTLE_MS);
 			this.#textTimer.unref?.();
@@ -259,7 +284,7 @@ export class MessageWriter implements TurnSink {
 		}
 		if (context) usage.contextTokens = context.used;
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-		// Subscription usage through the official runtime: no per-token price is known, cost stays 0.
+		if (this.#cost) calculateUsageCost(this.#cost, usage, this.output.timestamp);
 	}
 
 	/** `continues`: the Antigravity turn goes on in the next reply (calls still running say this). */

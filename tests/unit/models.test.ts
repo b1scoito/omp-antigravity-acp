@@ -92,6 +92,15 @@ describe("roster", () => {
 		expect(models[0]?.reasoning).toBe(true);
 		expect(models[1]?.reasoning).toBe(false);
 		expect(models[0]?.input).toEqual(["text"]);
+		// Unknown to the price list: unpriced, never a guess.
+		expect(models[0]?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+	});
+
+	test("providerModels prices known models at their list price", () => {
+		const neonPrice = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 };
+		const models = providerModels(roster(), false, id => (id === "gemini-4-neon" ? neonPrice : undefined));
+		expect(models.find(m => m.id === "gemini-4-neon")?.cost).toEqual(neonPrice);
+		expect(models.find(m => m.id === "orchestrator")?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 	});
 });
 

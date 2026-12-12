@@ -73,8 +73,8 @@ export class BackgroundWait {
 		}
 	}
 
-	/** The Antigravity turn ended: wake OMP once to show the rest, end every other job quietly. */
-	finished(note: string): void {
+	/** The Antigravity turn ended: wake OMP once to show the rest (no `note`: nothing to show), end every other job quietly. */
+	finished(note: string | undefined): void {
 		const first = this.#jobs.keys().next().value;
 		for (const key of [...this.#jobs.keys()]) this.#end(key, key === first ? note : undefined);
 	}

@@ -111,10 +111,10 @@
           "default": 30000
         },
         "backgroundAfterMs": {
-          "description": "Silence while Antigravity waits on its own running work after which the reply ends and that work shows as OMP background jobs; the next reply continues the turn. 0 = keep the reply open.",
+          "description": "Silence while Antigravity waits on its own running work after which the reply ends and that work shows as OMP background jobs; the next reply continues the turn. 0 = the reply stays open while Antigravity waits.",
           "type": "number",
           "minimum": 0,
-          "default": 30000
+          "default": 0
         }
       }
     },

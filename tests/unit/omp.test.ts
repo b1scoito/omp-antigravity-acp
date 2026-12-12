@@ -242,6 +242,14 @@ describe("MessageWriter", () => {
 		return { w, events, results };
 	}
 
+	test("prices usage at the model's list price across the turns of a reply", () => {
+		const cost = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 };
+		const w = new MessageWriter({ id: "gemini-4-neon", provider: "agy", api: "omp-antigravity-acp", cost }, { push: () => {} }, { toolRendering: "native", executedMarker: MARKER, onToolResult: () => {}, onStatus: () => {} });
+		w.addUsage({ inputTokens: 600_000, outputTokens: 100_000, cachedReadTokens: 1_000_000 }, undefined);
+		w.addUsage({ inputTokens: 400_000, outputTokens: 0 }, undefined);
+		expect(w.output.usage.cost).toEqual({ input: 3, output: 1.5, cacheRead: 0.15, cacheWrite: 0, total: 4.65 });
+	});
+
 	test("emits start, ordered blocks, and exactly one terminal event", () => {
 		const { w, events } = writer();
 		w.thinking("plan", "step-1");

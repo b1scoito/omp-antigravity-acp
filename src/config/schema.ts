@@ -35,7 +35,8 @@ export interface Timeouts {
 	quietNoticeMs: number;
 	/**
 	 * Silence while Antigravity waits on its own running work after which the reply ends and that work
-	 * shows as OMP background jobs (the next reply continues the turn). 0 = keep the reply open.
+	 * shows as OMP background jobs (the next reply continues the turn). 0 (default) = the reply stays
+	 * open while Antigravity waits, like an OMP agent waiting on its jobs.
 	 */
 	backgroundAfterMs: number;
 }
@@ -89,7 +90,7 @@ export const DEFAULT_CONFIG: AgyConfig = {
 		turnMs: 0,
 		cancelGraceMs: 10_000,
 		quietNoticeMs: 30_000,
-		backgroundAfterMs: 30_000,
+		backgroundAfterMs: 0,
 	},
 	maxProcesses: 4,
 	idleShutdownMs: 10 * 60_000,

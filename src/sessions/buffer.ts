@@ -7,8 +7,15 @@ import type { ToolEvent, TurnSink } from "./turn.ts";
 
 export class TurnBuffer implements TurnSink {
 	readonly #events: Array<(sink: TurnSink) => void> = [];
+	#output = false;
+
+	/** Something a reply would show: text or a tool call (an empty reply is a failure in OMP). */
+	get hasOutput(): boolean {
+		return this.#output;
+	}
 
 	text(delta: string, messageId: string | undefined): void {
+		if (delta.trim()) this.#output = true;
 		this.#events.push(sink => sink.text(delta, messageId));
 	}
 
@@ -17,6 +24,7 @@ export class TurnBuffer implements TurnSink {
 	}
 
 	tool(event: ToolEvent): void {
+		this.#output = true;
 		this.#events.push(sink => sink.tool(event));
 	}
 
@@ -24,6 +32,7 @@ export class TurnBuffer implements TurnSink {
 	status(): void {}
 
 	replay(sink: TurnSink): void {
+		this.#output = false;
 		for (const event of this.#events.splice(0)) event(sink);
 	}
 }

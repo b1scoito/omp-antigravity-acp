@@ -147,6 +147,48 @@ describe("replies across one Antigravity turn", () => {
 		expect(prompts(deps.record)).toBe(1);
 	});
 
+	test("a wake-up before Antigravity has anything new keeps the reply open instead of ending it empty", async () => {
+		const deps = await setup(
+			{
+				"watch ci": [
+					chunk("Started the watcher.", "step-1"),
+					{ update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "gh run watch", kind: "execute", status: "in_progress", rawInput: { CommandLine: "gh run watch" } } },
+					{ sleep: 900 },
+					{ update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", content: [{ type: "content", content: { type: "text", text: "CI green" } }] } },
+					chunk("CI passed.", "step-3"),
+					endTurn,
+				],
+			},
+			{ backgroundAfterMs: 150 },
+		);
+		const first = user("watch ci", 1);
+		const one = await runReply(deps, [first]);
+		expect(textOf(one.message)).toBe("Started the watcher.");
+		// OMP calls again while the watcher still runs and Antigravity has been quiet for longer than
+		// `backgroundAfterMs` (e.g. another job's notice): nothing to show yet, so the reply waits.
+		const notice = user("<system-notice>\nBackground job job-9 has completed.\n</system-notice>", 2);
+		const two = await runReply(deps, [first, one.message, ...one.results, notice]);
+		expect(textOf(two.message)).toBe("CI passed.");
+		expect(two.results).toMatchObject([{ toolCallId: "t1:end" }]);
+		expect(prompts(deps.record)).toBe(1);
+	});
+
+	test("steering before the reply shows anything ends the reply at its first output, never empty", async () => {
+		const deps = await setup({
+			"long task": [{ sleep: 300 }, chunk("Working on it.", "step-1"), { sleep: 2_000 }, chunk("Should not appear.", "step-1"), endTurn],
+			"use tabs": [chunk("Switched to tabs.", "step-3"), endTurn],
+		});
+		const first = user("long task", 1);
+		const pending = runReply(deps, [first]);
+		for (let i = 0; i < 250 && !deps.h.manager.session("omp-1")?.turn; i++) await Bun.sleep(10);
+		expect(steerReply(deps.h.manager, "omp-1", [{ type: "text", text: "use tabs" }])).toBe(true);
+		const one = await pending;
+		expect(textOf(one.message)).toBe("Working on it.");
+		const two = await runReply(deps, [first, one.message, user("use tabs", 2)]);
+		expect(textOf(two.message)).toBe("Switched to tabs.");
+		expect(prompts(deps.record)).toBe(2);
+	});
+
 	test("OMP live steering ends the reply where the user steered; the steering's own reply continues the turn", async () => {
 		const deps = await setup({
 			"long task": [chunk("Working on it.", "step-1"), { sleep: 2_000 }, chunk("Should not appear.", "step-1"), endTurn],

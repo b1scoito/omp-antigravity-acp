@@ -191,6 +191,13 @@ prompt whose turn ran tools is never re-sent automatically. No prompt "cloaking"
   OpenAI-specific setting `providers.openaiLiveSteering` is on (default off). Typed messages are
   therefore taken from the `input` event: the text is steered into the running Antigravity turn,
   the reply ends, and OMP delivers its queued copy at that boundary (recognised, not sent again).
+* OMP treats a reply that ends (`stop`) without text or a tool call as an empty stop: it drops it and
+  retries with an `empty-stop-retry` reminder, up to 3 times, then shows "Retry failed after 3
+  attempts". A reply that ends early (steering, background waits) therefore ends only once it shows
+  something.
+* The Tern model list shows a model whose cost is all zero as free. OMP's catalog prices its own
+  `antigravity-cli` rows at the models' API list prices (`pricing-peer`), and `calculateCost` prices
+  their plan usage the same way.
 * `ctx.startAsyncJob` jobs hold OMP's run open like native background jobs (job list, `proc://`, the
   waiting view); a job that completes is delivered as a `<system-notice>Background job … has
   completed` message that starts the next provider call. Cancelled extension jobs are not delivered.

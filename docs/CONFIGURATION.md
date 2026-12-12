@@ -33,7 +33,7 @@ A project file comes from whatever repository is checked out, so it cannot set `
 | `timeouts.turnMs` | 0 (off) | Whole turn. |
 | `timeouts.cancelGraceMs` | 10 000 | Wait for `stopReason: "cancelled"` after `session/cancel`. |
 | `timeouts.quietNoticeMs` | 30 000 | Silence after which OMP's working indicator says the runtime is quiet but alive. |
-| `timeouts.backgroundAfterMs` | 30 000 | Silence while Antigravity waits on its own running work after which the reply ends and that work shows as OMP background jobs (the next reply continues the turn; cancelling such a job cancels the turn). 0 = keep the reply open. |
+| `timeouts.backgroundAfterMs` | 0 (off) | Silence while Antigravity waits on its own running work after which the reply ends and that work shows as OMP background jobs (the next reply continues the turn; cancelling such a job cancels the turn). 0 = the reply stays open while Antigravity waits. |
 | `maxProcesses` | 4 | Concurrent `agy acp` processes (one per project). An idle one is stopped to make room. |
 | `idleShutdownMs` | 600 000 | Stop a runtime with no running turn after this long. Its sessions are restored on next use. |
 | `maxFrameBytes` | 32 MiB | Largest accepted JSON-RPC frame. |

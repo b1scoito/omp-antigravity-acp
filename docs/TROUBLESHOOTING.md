@@ -87,9 +87,10 @@ OMP's `PATH`, then at the installer's location (`~/.local/bin/agy`, or
 
 Antigravity runs long commands, subagents and workflows in the background and keeps the turn open
 until they report back. OMP's working indicator shows what it is waiting on; the turn is not
-cancelled for silence meanwhile. After `timeouts.backgroundAfterMs` the reply ends and the work
-shows as OMP background jobs (the job list, `proc://`); the next reply continues the turn when one
-finishes. Cancelling one of those jobs, or pressing Esc while a reply streams, cancels the turn.
+cancelled for silence meanwhile, and Esc cancels it. With `timeouts.backgroundAfterMs` set, the
+reply ends after that much silence and the work shows as OMP background jobs (the job list,
+`proc://`); the next reply continues the turn when one finishes, and cancelling one of those jobs
+cancels the turn.
 
 ## An MCP server is missing in Antigravity
 
