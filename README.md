@@ -178,7 +178,8 @@ interrupting all their conversations. The monitors do not support Agent Hub chat
 - If the Antigravity conversation has not seen part of the OMP session (for example earlier
   messages answered by another model), that part is sent once with the next message.
 - A message whose turn already ran tools is not sent again automatically.
-- OMP's automatic compaction is skipped for these models: Antigravity manages its own context.
+- Antigravity manages its own context. OMP's automatic and idle compaction pause for `agy` and
+  resume with your settings on the next native model turn. No config file is changed.
 - Rewinding, editing or forking the OMP branch forks the Antigravity conversation after the same
   turn (Antigravity's own per-turn fork), so it continues from exactly what the branch shows.
 - A message you type while Antigravity works goes into the running turn at once (Antigravity's

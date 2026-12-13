@@ -176,8 +176,9 @@ prompt whose turn ran tools is never re-sent automatically. No prompt "cloaking"
 * OMP auto-retries failed turns only when no text was committed (`turn-recovery.ts`
   `isRetryableError`); failures here always write the error into the message, and a delivered
   input is refused if OMP sends it again.
-* `session_before_compact` can cancel OMP compaction; it is cancelled for agy models because
-  Antigravity owns its context (`/antigravity compact` runs its native `/compact`).
+* `session_before_compact` runs after OMP announces automatic compaction. A veto shows as a
+  cancellation and can repeat at every tool boundary. Instead the extension suspends automatic
+  and idle compaction in the active agy session. `/antigravity compact` runs agy's own `/compact`.
 * `"antigravity-acp"` is a reserved built-in API id; this extension uses provider `agy`, API
   `omp-antigravity-acp`.
 * After Esc, OMP removes an interrupted turn that produced no output from the branch (and puts the

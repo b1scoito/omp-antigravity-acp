@@ -7,8 +7,8 @@
  *    session's turns run on Antigravity;
  *  - `/antigravity …` commands; `/antigravity delegate` runs Antigravity as an external agent in the
  *    Agent Hub via `ctx.startAgent`;
- *  - `session_before_compact`: OMP compaction is skipped for Antigravity models (Antigravity manages
- *    its own context; `/antigravity compact` runs its native /compact).
+ *  - Session-only automatic compaction policy: Antigravity manages its own context;
+ *    `/antigravity compact` runs its native /compact.
  */
 
 import * as PiAi from "@oh-my-pi/pi-ai";
@@ -16,6 +16,8 @@ import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { syncCompaction } from "./omp/compaction.ts";
 import { defaultAgentDir, globalConfigPath, loadConfig, projectConfigPath, stateDir } from "./config/schema.ts";
 import { type DiagnosticSink, JsonlDiagnosticSink, NULL_SINK } from "./diagnostics/logger.ts";
 import { RosterStore } from "./models/store.ts";
@@ -157,6 +159,10 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 	registerCommands(pi, state);
 
 	const track = (ctx: ExtensionContext) => {
+		// OMP binds the session's settings for the duration of an extension handler.
+		// before_agent_start precedes preflight; turn_start covers in-loop model changes.
+		const scope = findScopedSettings(ctx.cwd);
+		if (scope) syncCompaction(scope, ctx.model?.provider === PROVIDER_ID);
 		const id = sessionIdOf(ctx);
 		if (!id) return;
 		state.contexts.set(id, ctx);
@@ -250,18 +256,14 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		});
 	});
 
-	// Automatic compaction: Antigravity compacts its own context when it needs to.
-	pi.on("session_before_compact", (_event, ctx) => {
-		if (ctx.model?.provider !== PROVIDER_ID) return undefined;
-		return { cancel: true };
-	});
-
 	pi.on("agent_end", (_event, ctx) => {
 		const id = sessionIdOf(ctx);
 		if (id) cancelPendingTool(state.manager, id);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		const scope = findScopedSettings(ctx.cwd);
+		if (scope) syncCompaction(scope, undefined);
 		const id = sessionIdOf(ctx);
 		if (id) {
 			cancelPendingTool(state.manager, id);
