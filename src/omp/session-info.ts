@@ -13,6 +13,8 @@ export const STATUS_KEY = "antigravity";
 export function syncSessionInfo(state: ExtensionState, session: LiveSession): void {
 	const id = session.ompSessionId;
 	const ctx = state.contexts.get(id);
+	// Agent Hub owns the worker name; a conversation title is not a new assignment.
+	if (ctx?.agent?.kind === "sub") return;
 	const mode = session.state.mode;
 
 	const label = state.roster.roster?.modes.find(m => m.value === mode)?.name ?? mode;

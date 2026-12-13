@@ -9,7 +9,7 @@
  * appear when the transcript is reloaded.
  */
 
-import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "../util/guards.ts";
 import { mergePlan, todoState, type TodoPhase } from "./todos.ts";
 
@@ -23,7 +23,10 @@ export type CommandFrame = (result: ToolResultMessage, args: Record<string, unkn
 
 /** The host's provider-executed-tool bridge, as far as Antigravity's results use it. */
 export interface LiveBridge {
-	commandFrames(): Promise<CommandFrame | undefined>;
+	/** Bind worker progress before the first call, and return the host's background command sink. */
+	prepare(worker: boolean): Promise<CommandFrame | undefined>;
+	/** OMP's Task monitor counts execution starts, not streamed tool-call blocks. */
+	start?(call: ToolCall): void;
 	/** End a call's card with its result. */
 	settle(result: ToolResultMessage): void;
 	/** Settle and persist the same phased snapshot, even for a plan of only one step. */
@@ -50,14 +53,21 @@ export function liveBridge(options: unknown, branch: () => readonly unknown[] = 
 				// Cosmetic: the result still reaches the transcript through `cursorOnToolResult`.
 			});
 	};
-	return {
-		async commandFrames() {
+	let workerFrames: CommandFrame | undefined;
+	const settle = (result: ToolResultMessage) => {
+		if (workerFrames) return workerFrames(result, {}, true);
+		withHandlers(handlers => {
+			if (typeof handlers.editSettled === "function") handlers.editSettled(result);
+		});
+	};
+	const live: LiveBridge = {
+		async prepare(worker) {
 			// editSettled hard-codes "edit", so it cannot park a bash card. OMP 19.5.1's
 			// Cursor bridge exposes the session's event sink; other hosts may not.
 			const handlers = await handlersForSession().catch(() => undefined);
 			const emit = isRecord(handlers) && isRecord(handlers.options) ? handlers.options.emitEvent : undefined;
 			if (typeof emit !== "function") return undefined;
-			return (result, args, start) => {
+			const send: CommandFrame = (result, args, start) => {
 				const { toolCallId, toolName, isError } = result;
 				const transformed: unknown = typeof options.transformToolResult === "function" ? options.transformToolResult(result, toolName) : result;
 				const safe = isRecord(transformed) ? transformed : result;
@@ -70,11 +80,20 @@ export function liveBridge(options: unknown, branch: () => readonly unknown[] = 
 				if (start) emit({ type: "tool_execution_end", toolCallId, toolName, result: frame, isError });
 				else emit({ type: "tool_execution_update", toolCallId, toolName, args, partialResult: frame });
 			};
+			// The main UI already creates cards from the stream. Only headless Task workers
+			// need an explicit start; their matching end must carry the actual tool name.
+			if (worker) {
+				workerFrames = send;
+				live.start = call => {
+					const args = typeof options.transformToolCallArguments === "function"
+						? options.transformToolCallArguments(call.arguments, call.name) : call.arguments;
+					const intent = call.intent && typeof options.sanitizeToolText === "function" ? options.sanitizeToolText(call.intent) : call.intent;
+					emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args, intent });
+				};
+			}
+			return send;
 		},
-		settle: result =>
-			withHandlers(handlers => {
-				if (typeof handlers.editSettled === "function") handlers.editSettled(result);
-			}),
+		settle,
 		todos: (plan, result) => {
 			const state = todoState(branch());
 			// Several plans can arrive in the same ACP packet, before the async bridge catches up.
@@ -90,11 +109,14 @@ export function liveBridge(options: unknown, branch: () => readonly unknown[] = 
 				...result, content: [{ type: "text", text: summary }],
 				details: { op: "view", phases: shown, storage: "session" },
 			};
-			withHandlers(handlers => {
-				if (changed && typeof handlers.todoSync === "function") handlers.todoSync({ todos: tasks, merged: false }, result.toolCallId, null, "update");
-				else if (typeof handlers.editSettled === "function") handlers.editSettled(card);
-			});
+			if (changed) {
+				withHandlers(handlers => {
+					if (typeof handlers.todoSync === "function") handlers.todoSync({ todos: tasks, merged: false }, result.toolCallId, null, "update");
+					else settle(card);
+				});
+			} else settle(card);
 			return card;
 		},
 	};
+	return live;
 }

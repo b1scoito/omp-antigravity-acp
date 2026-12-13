@@ -27,6 +27,7 @@ import type {
 } from "../acp/types.ts";
 import type { Timeouts } from "../config/schema.ts";
 import type { AgyRuntime } from "../runtime/process.ts";
+import type { NativeMcp } from "./native-mcp.ts";
 
 export interface ToolDiff {
 	path: string;
@@ -96,6 +97,7 @@ interface ToolState {
 	status: ToolCallStatus;
 	started: boolean;
 	ended: boolean;
+	native?: boolean;
 	paths: Set<string>;
 	/** A previous reply's card still owns this result, even while the turn is between sinks. */
 	onEnd?: (event: ToolEvent | undefined, cancelled: boolean) => void;
@@ -123,6 +125,7 @@ export class ActiveTurn {
 	#lastMessageId: string | undefined;
 	readonly #timeouts: Timeouts;
 	readonly #ask: PermissionAsker;
+	readonly #native?: NativeMcp;
 	#phase: TurnPhase = "starting";
 	#promptSeq = 0;
 	readonly #startedAt = Date.now();
@@ -144,7 +147,8 @@ export class ActiveTurn {
 	#graceTimer: Timer | undefined;
 	#unsubscribeExit: (() => void) | undefined;
 
-	constructor(runtime: AgyRuntime, sessionId: string, sink: TurnSink, timeouts: Timeouts, ask: PermissionAsker) {
+	constructor(runtime: AgyRuntime, sessionId: string, sink: TurnSink, timeouts: Timeouts, ask: PermissionAsker, native?: NativeMcp) {
+		this.#native = native;
 		this.#runtime = runtime;
 		this.#sessionId = sessionId;
 		this.#sink = sink;
@@ -295,6 +299,7 @@ export class ActiveTurn {
 		const done = this.#done;
 		if (!done || this.#phase === "finished") return;
 		this.#phase = "finished";
+		this.#native?.endTurn();
 		clearInterval(this.#ticker);
 		clearTimeout(this.#graceTimer);
 		this.#unsubscribeExit?.();
@@ -313,6 +318,7 @@ export class ActiveTurn {
 		if (!this.#done || this.#phase === "finished" || this.#cancelReason) return;
 		this.#cancelReason = reason;
 		this.#phase = "cancelling";
+		this.#native?.endTurn();
 		this.#sink.status("Antigravity: cancelling…");
 		// Spec: the client answers every pending permission request with `cancelled`.
 		this.#permissionAbort.abort();
@@ -406,8 +412,13 @@ export class ActiveTurn {
 		if (!state.started) {
 			state.started = true;
 			this.#sawTools = true;
-			this.#sink.tool({ ...base, phase: "start", status: state.status });
-			this.#emit({ kind: "tool-start", id: update.toolCallId, title: state.title });
+			// The ACP wrapper is transport, not a second command. Only the authenticated
+			// tools/call can request execution; the announcement alone never runs a tool.
+			state.native = state.name === "call_mcp_tool" && this.#native?.observe(update.toolCallId, state.rawInput, false);
+			if (!state.native) {
+				this.#sink.tool({ ...base, phase: "start", status: state.status });
+				this.#emit({ kind: "tool-start", id: update.toolCallId, title: state.title });
+			}
 		}
 		if (state.status === "in_progress" || state.status === "pending") {
 			if (this.#phase === "generating") this.#phase = "tool-running";
@@ -415,6 +426,10 @@ export class ActiveTurn {
 		if (!state.ended && (state.status === "completed" || state.status === "failed")) {
 			state.ended = true;
 			if (this.#phase === "tool-running") this.#phase = "generating";
+			if (state.native) {
+				this.#native?.observe(update.toolCallId, state.rawInput, true);
+				return;
+			}
 			const texts: string[] = [];
 			const diffs: ToolDiff[] = [];
 			for (const content of update.content ?? []) {

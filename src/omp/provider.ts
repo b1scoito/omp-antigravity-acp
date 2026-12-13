@@ -1,9 +1,9 @@
 /**
  * OMP command-backed provider (docs/extensions.md "Command-backed providers"): selecting an `agy/…`
- * model makes the main OMP session's turns run on Antigravity. Antigravity owns inference, context,
+ * model makes an OMP session's turns run on Antigravity. Antigravity owns inference, context,
  * tools and its agent loop; each OMP turn is one Antigravity prompt turn (plus one per question it
- * asks). Antigravity's tool calls appear as OMP tool calls marked as already executed, so OMP's loop
- * runs none of them and ends the turn (no nested loop).
+ * asks). Antigravity's own calls are always marked already executed. An opt-in MCP request for an
+ * OMP tool instead suspends the ACP reply until OMP's normal tool loop supplies its result.
  */
 
 import type { Api, AssistantMessageEventStream, Context, Model, OAuthLoginCallbacks, SimpleStreamOptions, UsageProvider } from "@oh-my-pi/pi-ai";
@@ -16,6 +16,7 @@ import { runPrediction } from "../runtime/prediction.ts";
 import type { RosterStore } from "../models/store.ts";
 import type { ContentBlock } from "../acp/types.ts";
 import { TurnBuffer } from "../sessions/buffer.ts";
+import type { NativeRequest } from "../sessions/native-mcp.ts";
 import type { AgyPayload, LiveSession, SessionManager, TurnOutcome, TurnRun } from "../sessions/manager.ts";
 import { answerPrompt, askUser } from "./ask.ts";
 import { BackgroundWait } from "./background.ts";
@@ -101,6 +102,7 @@ interface Detached {
 	wait: BackgroundWait | undefined;
 	/** Steering already sent into the turn: its OMP message arrives as the next input. */
 	steered: Set<string>;
+	native?: NativeRequest;
 }
 
 /**
@@ -131,9 +133,38 @@ export function steerReply(manager: SessionManager, sessionId: string, blocks: C
 	return registry(STEERABLE, manager).get(sessionId)?.(blocks) ?? false;
 }
 
+/** An abort, model switch or tool hook can end the OMP run without a provider continuation. */
+export function cancelPendingTool(manager: SessionManager, id: string): void {
+	const detached = DETACHED.get(manager);
+	const pending = detached?.get(id);
+	if (!pending?.native) return;
+	detached?.delete(id);
+	void pending.run.turn.cancel(new AgyError("cancelled", "OMP stopped while handling an MCP request."));
+}
+
 /** Steering is recognised by its text when OMP delivers it (OMP trims and envelopes typed text). */
 function steeringKey(block: ContentBlock): string | undefined {
 	return block.type === "text" ? block.text.trim() : undefined;
+}
+
+/**
+ * OMP stores Task's shared context separately from the user message. Only general-purpose
+ * workers can delegate to another agent runtime: agy cannot enforce a specialist's system
+ * prompt, a narrowed tool grant, or a contract requiring OMP's yield tool.
+ */
+function workerContext(ctx: ExtensionContext): string | undefined {
+	const init = ctx.sessionManager.getBranch().findLast(entry => entry.type === "session_init");
+	if (!init) throw new AgyError("model-selection", "Cannot verify this OMP worker's task permissions. Use a native OMP model.");
+	if (init.outputSchema !== undefined || init.workPoolYieldItems?.length) {
+		throw new AgyError("model-selection", "Antigravity cannot yield structured results to OMP. Use a plain-text task or a native OMP model.");
+	}
+	if (
+		!init.agent || !/^(?:task|m\d+)$/.test(init.agent) || init.readOnly || init.restrictToolNames ||
+		init.mcpServers !== undefined || !["read", "bash", "edit", "write"].every(name => init.tools.includes(name))
+	) {
+		throw new AgyError("model-selection", "Antigravity runs its own tools. Use an unrestricted OMP task or a tagged model, not a restricted or specialist worker.");
+	}
+	return init.context;
 }
 
 export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConfig["streamSimple"]> {
@@ -152,6 +183,9 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 		} catch (error) {
 			configError = error;
 		}
+		const worker = ctx?.agent?.kind === "sub";
+		const tools = ctx?.agent?.kind === "main" && config?.ompTools.length && !config.sandbox && !config.agyArgs.some(arg => /^--sandbox(?:=|$)/.test(arg))
+			? context.tools?.filter(tool => config.ompTools.includes(tool.name)) ?? [] : [];
 		const cards = side ? undefined : liveBridge(options, () => branchOf(ctx));
 		let frames: CommandFrame | undefined;
 		const writer = new MessageWriter(model, stream, {
@@ -168,7 +202,16 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 		 */
 		const drive = async (session: LiveSession, run: TurnRun, held: BackgroundWait | undefined, agyConfig: AgyConfig): Promise<TurnOutcome | undefined> => {
 			const stop = new AbortController();
-			const split = Promise.withResolvers<{ steer?: ContentBlock[] }>();
+			const split = Promise.withResolvers<{ steer?: ContentBlock[]; native?: NativeRequest }>();
+			const bridge = session.native;
+			bridge?.listen(session.agySessionId, () => {
+				if (session.turn !== run.turn || run.turn.phase === "cancelling") return;
+				const native = bridge.take(tools, session.state.mode === "plan");
+				if (native) {
+					bridge.pause();
+					split.resolve({ native });
+				}
+			});
 			const live = () => session.turn === run.turn && (run.turn.phase === "generating" || run.turn.phase === "tool-running");
 			const deliver = (blocks: ContentBlock[]): boolean => {
 				if (!live() || writer.openQuestions.length > 0) return false;
@@ -177,6 +220,7 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				} catch {
 					return false;
 				}
+				bridge?.pause();
 				split.resolve({ steer: blocks });
 				return true;
 			};
@@ -196,7 +240,8 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				return true;
 			};
 			steerable.set(session.ompSessionId, steerNow);
-			const after = agyConfig.timeouts.backgroundAfterMs;
+			// An MCP client needs a listening provider throughout the turn, including idle waits.
+			const after = bridge ? 0 : agyConfig.timeouts.backgroundAfterMs;
 			const timer =
 				after > 0 && ctx?.startAsyncJob
 					? setInterval(() => {
@@ -230,13 +275,13 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 			try {
 				const outcome = await Promise.race([run.done.then(result => ({ result })), split.promise]);
 				if ("result" in outcome) return outcome.result;
-				const steer = outcome.steer;
+				const { steer, native } = outcome;
 				const payload = deps.manager.splitTurn(session, steer);
 				const buffer = new TurnBuffer();
 				run.turn.setSink(buffer);
-				run.turn.bindSignal(undefined);
+				if (!native) run.turn.bindSignal(undefined);
 				let wait = held;
-				if (ctx?.startAsyncJob && (!steer || (frames && writer.hasPendingCommands))) {
+				if (ctx?.startAsyncJob && ((!steer && !native) || (frames && writer.hasPendingCommands))) {
 					if (!wait) {
 						const created = new BackgroundWait(ctx, () => void run.turn.cancel(new AgyError("cancelled", "An Antigravity background job was cancelled in OMP")));
 						const unobserve = run.turn.observe(activity => created.activity(activity));
@@ -250,14 +295,16 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 						});
 						wait = created;
 					}
-					if (!steer) wait.detach(run.turn.runningTools);
+					if (!steer && !native) wait.detach(run.turn.runningTools);
 					if (frames) writer.parkCommands(run.turn, wait, frames);
 				}
-				detached.set(session.ompSessionId, { session, run, buffer, wait, steered: new Set((steer ?? []).flatMap(block => steeringKey(block) ?? [])) });
+				detached.set(session.ompSessionId, { session, run, buffer, wait, native, steered: new Set((steer ?? []).flatMap(block => steeringKey(block) ?? [])) });
 				writer.addUsage(undefined, session.usage);
-				writer.finish(payload, CONTINUES);
+				if (native) writer.requestTool(native.call, payload, CONTINUES);
+				else writer.finish(payload, CONTINUES);
 				return undefined;
 			} finally {
+				bridge?.pause();
 				if (steerable.get(session.ompSessionId) === steerNow) steerable.delete(session.ompSessionId);
 				clearInterval(timer);
 				stop.abort();
@@ -289,10 +336,12 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					writer.finish(undefined);
 					return;
 				}
-				const input = extractInput(context, deps.imagesSupported());
-				if (ctx?.startAsyncJob && config.toolRendering === "native") frames = await cards?.commandFrames();
+				const shared = worker ? workerContext(ctx) : undefined;
+				const held = detached.get(sessionId);
+				const input = extractInput(context, deps.imagesSupported(), !!held?.native);
+				if ((worker || ctx?.startAsyncJob) && config.toolRendering === "native") frames = await cards?.prepare(worker);
 				// OMP's wake-up after Antigravity work it showed as jobs: Antigravity already has those results.
-				let fresh = input.blocks.filter(block => !isJobNotice(block));
+				let fresh = tools.length ? input.blocks : input.blocks.filter(block => !isJobNotice(block));
 				const asker = createPermissionAsker(() => deps.contextFor(sessionId), cwd);
 				const level = options?.reasoning === undefined || !model.reasoning ? undefined : String(options.reasoning);
 				let result: TurnOutcome | undefined;
@@ -300,8 +349,22 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				let run: TurnRun | undefined;
 				let wait: BackgroundWait | undefined;
 
-				const held = detached.get(sessionId);
 				if (held) {
+					if (held.native) {
+						const { call, answer } = held.native;
+						const response = context.messages.findLast(m => m.role === "toolResult" && m.toolCallId === call.id);
+						if (response?.role !== "toolResult" || response.toolName !== call.name ||
+							input.payload?.sessionId !== held.session.agySessionId || input.payload.digest !== held.session.digest) {
+							cancelPendingTool(deps.manager, sessionId);
+							throw new AgyError("replay-refused", "Missing or mismatched OMP tool result. Antigravity was stopped without repeating the call.");
+						}
+						// Completed OMP jobs are news to agy. Return them alongside the tool
+						// result rather than interrupting its still-open MCP request with a prompt.
+						const content = response.content.filter(b => b.type === "text" || b.type === "image");
+						for (const block of fresh) if (block.type === "text" && isJobNotice(block)) content.push(block);
+						answer({ content, isError: response.isError });
+						fresh = fresh.filter(b => !isJobNotice(b));
+					}
 					// The turn this session's previous reply ended in goes on here.
 					detached.delete(sessionId);
 					({ session, run, wait } = held);
@@ -337,7 +400,7 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					deps.manager.assertNotDelivered(sessionId, input.key);
 					// A session imported from Antigravity (`/resume @agy`, `omp --from-agy`) continues that conversation.
 					const imported = input.payload ? undefined : importedConversation(ctx, cwd);
-					const prepared = await deps.manager.prepare(sessionId, cwd, input.payload ?? imported, config, workspaceDirectories(ctx));
+					const prepared = await deps.manager.prepare(sessionId, cwd, input.payload ?? imported, config, workspaceDirectories(ctx), tools);
 					session = prepared.session;
 					// Hand over what this Antigravity conversation has not seen: the branch from before it
 					// started (once), and what other models said since its last turn.
@@ -355,12 +418,15 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					const command = fresh[0]?.type === "text" && fresh[0].text.trimStart().startsWith("/");
 					const todos = !command && ctx && config.toolRendering === "native" ? todoState(branchOf(ctx)) : undefined;
 					const open = todos && todoHandoff(todos.restorable ?? todos.latest);
-					if (ctx && history.some(m => m.role === "toolResult" && m.toolName === "task" && isRecord(m.details) && isRecord(m.details.async))) {
+					if (ctx && !session.native && history.some(m => m.role === "toolResult" && m.toolName === "task" && isRecord(m.details) && isRecord(m.details.async))) {
 						ctx.ui.notify("OMP agents stay in Agent Hub (Alt+A). Antigravity cannot resume them; launching replacements can duplicate work.", "warning");
 					}
 					const built = buildHandoff(history, open !== session.lastTodoHandoff ? open : undefined);
 					const handoff = built && built.type === "text" && built.text !== session.lastHandoff ? built : undefined;
 					const prompt = handoff ? [handoff, ...fresh] : fresh;
+					if (shared && session.origin === "new" && session.turns === 0) {
+						prompt.unshift({ type: "text", text: `<task_context>\n${shared}\n</task_context>\n\n` });
+					}
 					await deps.manager.select(session, { modelId: model.id, ...(level ? { level } : {}) });
 					// Recorded in this turn's payload, so a restored conversation does not get it again.
 					session.historyComplete = true;

@@ -92,7 +92,7 @@ function runReply(
 		executedMarker: MARKER,
 		login: async () => "",
 	});
-	streamSimple(MODEL, { messages } as Context, {
+	streamSimple(MODEL, { messages, tools: [{ name: "todo", description: "Manage tasks", parameters: { type: "object" } }] } as Context, {
 		sessionId: "omp-1",
 		cwd: deps.cwd,
 		cursorOnToolResult: (result: ToolResultMessage) => results.push(result),
@@ -110,6 +110,107 @@ const prompts = (record: string) =>
 		.split("\n")
 		.map(line => JSON.parse(line) as { method?: string })
 		.filter(message => message.method === "session/prompt").length;
+
+describe("native MCP round trips", () => {
+	const request = { mcp: { id: "acp-1", name: "omp_todo", arguments: { op: "view" } } };
+	const start = async () => {
+		const deps = await setup({ "show list": [request, endTurn] });
+		Object.assign(deps.ctx, { agent: { kind: "main" } });
+		deps.config.ompTools = ["todo"];
+		const first = user("show list");
+		const one = await runReply(deps, [first]);
+		expect(one.message.stopReason).toBe("toolUse");
+		const call = one.message.content.find(b => b.type === "toolCall");
+		if (!call) throw new Error("No OMP tool request");
+		expect(call.name).toBe("todo");
+		expect(call.arguments).toEqual({ op: "view" });
+		expect(Reflect.has(call, MARKER)).toBe(false);
+		expect(one.results).toEqual([]);
+		const result: ToolResultMessage = { role: "toolResult", toolName: call.name, toolCallId: call.id, content: [{ type: "text", text: "List denied" }], isError: true, timestamp: Date.now() };
+		return { deps, first, one, result };
+	};
+
+	test("only OMP executes the call; denial returns through the original pending MCP request", async () => {
+		const { deps, first, one, result } = await start();
+		const two = await runReply(deps, [first, one.message, result]);
+		expect(textOf(two.message)).toBe("error: List denied");
+		expect(two.results).toEqual([]);
+		expect(prompts(deps.record)).toBe(1);
+	});
+
+	test("a different call's result never answers an outstanding request", async () => {
+		const { deps, first, one, result } = await start();
+		const two = await runReply(deps, [first, one.message, { ...result, toolCallId: "unrelated" }]);
+		expect(two.message.errorMessage).toContain("mismatched OMP tool result");
+		expect(prompts(deps.record)).toBe(1);
+	});
+});
+
+describe("OMP task workers", () => {
+	const init = {
+		type: "session_init", agent: "m1", context: "Use the blue fixture.", tools: ["read", "bash", "edit", "write"],
+		systemPrompt: ["Private system instruction"],
+	};
+
+	test("shared context accompanies the assignment once; a cold follow-up uses OMP's reply relay", async () => {
+		const deps = await setup({ assignment: [chunk("BLUE", "a"), endTurn], "check again": [chunk("GREEN", "b"), endTurn] }, {}, [init]);
+		Object.assign(deps.ctx, { agent: { kind: "sub", name: "m1" } });
+		const first = user("assignment", 1);
+		const one = await runReply(deps, [first]);
+		expect(textOf(one.message)).toBe("BLUE");
+		deps.h.manager.release("omp-1");
+		const wake = '<irc>\nIncoming IRC message from agent `Main`:\n\ncheck again\n\nIf response expected, reply via `write` (`path: "agent://Main"`, `content: "…"`), when available; otherwise what you `yield` or say last this turn is delivered to `Main` when you stop.\n</irc>';
+		const two = await runReply(deps, [first, one.message, user(wake, 2)]);
+		expect(textOf(two.message)).toBe("GREEN");
+		const inbound = readFileSync(deps.record, "utf8").trim().split("\n").map(line => JSON.parse(line) as {
+			method: string; params: { sessionId: string; prompt: { type: string; text: string }[] };
+		});
+		const sent = inbound.filter(m => m.method === "session/prompt").map(m => m.params);
+		expect(sent[0]?.prompt.map(part => part.text)).toEqual([expect.stringContaining(init.context), "assignment"]);
+		expect(sent[1]?.sessionId).toBe(sent[0]?.sessionId);
+		expect(sent[1]?.prompt).toEqual([{ type: "text", text: expect.stringContaining("check again") }]);
+		expect(JSON.stringify(sent[1])).not.toContain(init.context);
+		expect(JSON.stringify(sent)).not.toContain("agent://");
+		expect(JSON.stringify(sent)).not.toContain("Private system instruction");
+	});
+
+	test("restricted and structured workers fail before opening an Antigravity conversation", async () => {
+		const branch = [init];
+		const deps = await setup({}, {}, branch);
+		Object.assign(deps.ctx, { agent: { kind: "sub" } });
+		for (const restriction of [
+			{ readOnly: true }, { tools: ["read"] }, { restrictToolNames: true }, { mcpServers: [] },
+			{ agent: "reviewer" }, { outputSchema: { type: "object" } },
+		]) {
+			branch.push({ ...init, ...restriction });
+			const reply = await runReply(deps, [user("restricted task")]);
+			expect(reply.message.stopReason).toBe("error");
+			expect(reply.message.errorMessage).toContain("Antigravity");
+			branch.pop();
+		}
+		expect(deps.h.manager.sessions).toHaveLength(0);
+		expect(prompts(deps.record)).toBe(0);
+	});
+
+	test("Task sees one start and the matching failure, not a second edit or execution", async () => {
+		const call = { update: { sessionUpdate: "tool_call", toolCallId: "build", kind: "execute", status: "in_progress", rawInput: { CommandLine: "make", toolSummary: "Building" } } };
+		const end = { update: { sessionUpdate: "tool_call_update", toolCallId: "build", status: "failed", rawOutput: { exit_code: 1, output: "failed" } } };
+		const deps = await setup({ "build now": [call, end, end, chunk("Failed.", "done"), endTurn] }, {}, [{ ...init, agent: "task" }]);
+		Object.assign(deps.ctx, { agent: { kind: "sub", name: "task" } });
+		const frames: unknown[] = [];
+		const out = await runReply(deps, [user("build now")], undefined, {
+			options: { emitEvent: (event: unknown) => frames.push(event) },
+			editSettled: () => frames.push("unexpected edit"),
+		});
+		expect(frames).toEqual([
+			expect.objectContaining({ type: "tool_execution_start", toolCallId: "build", toolName: "bash", intent: "Building", args: expect.objectContaining({ command: "make" }) }),
+			expect.objectContaining({ type: "tool_execution_end", toolCallId: "build", toolName: "bash", isError: true }),
+		]);
+		expect(out.results.map(r => r.toolCallId)).toEqual(["build"]);
+		const callBlock = out.message.content.find(b => b.type === "toolCall");
+		expect(callBlock && Reflect.get(callBlock, MARKER)).toBe(true);
+	});
+});
 
 describe("replies across one Antigravity turn", () => {
 	test("a command killed after steering settles its original card without a second bash call", async () => {

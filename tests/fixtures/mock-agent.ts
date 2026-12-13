@@ -7,6 +7,7 @@
  *   { "update": <SessionUpdate> }              session/update notification
  *   { "sleep": ms }
  *   { "permission": { toolCall, options } }    request_permission; the outcome is echoed as text
+ *   { "mcp": { name, arguments, id } }         announce and call a session's OMP MCP tool
  *   { "respond": { stopReason, usage? } }     answer the prompt
  *   { "error": { code, message } }            answer the prompt with an error
  *   { "exit": code }                           terminate the process
@@ -61,6 +62,7 @@ const legacy =
 const modes = scenario.modes ?? ["default", "accept-edits", "auto", "plan"];
 
 interface SessionState {
+	bridge?: { url: string; headers: { name: string; value: string }[] };
 	model: string;
 	level: string | undefined;
 	mode: string;
@@ -124,10 +126,12 @@ function setup(sessionId: string, state: SessionState): Record<string, unknown> 
 	return result;
 }
 
-function newState(): SessionState {
+function newState(params: Record<string, unknown>): SessionState {
+	const servers = params.mcpServers as Array<NonNullable<SessionState["bridge"]> & { name: string }> | undefined;
+	const bridge = servers?.find(s => s.name === "omp_native");
 	const model = scenario.defaultModel ?? families[0]?.value ?? "m";
 	const levels = levelsOf(model);
-	return { model, level: levels.length ? (scenario.defaultLevel ?? levels[levels.length - 1]) : undefined, mode: "default", prompting: undefined };
+	return { bridge, model, level: levels.length ? (scenario.defaultLevel ?? levels[levels.length - 1]) : undefined, mode: "default", prompting: undefined };
 }
 
 class RpcFailure extends Error {
@@ -166,7 +170,21 @@ async function runPrompt(id: number | string, sessionId: string, state: SessionS
 			const step = raw as Record<string, unknown>;
 			if (prompting.cancelled || prompting.superseded) break;
 			if ("update" in step) await notify(sessionId, step.update);
-			else if ("sleep" in step) {
+			else if ("mcp" in step) {
+				const { id: toolCallId, name, arguments: args } = step.mcp as { id: string; name: string; arguments: object };
+				const rawInput = { ServerName: "omp_native", ToolName: name, Arguments: args };
+				const call = { toolCallId, name: "call_mcp_tool", rawInput, kind: "execute" };
+				await notify(sessionId, { ...call, sessionUpdate: "tool_call", status: "in_progress" });
+				const bridge = state.bridge;
+				if (!bridge) throw new Error("No session MCP server");
+				const response = await fetch(bridge.url, {
+					method: "POST", headers: Object.fromEntries(bridge.headers.map(h => [h.name, h.value])),
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args, _meta: { "antigravity.google/conversation_id": sessionId } } }),
+				});
+				const { result } = await response.json() as { result: { content: { text: string }[]; isError: boolean } };
+				await notify(sessionId, { ...call, sessionUpdate: "tool_call_update", status: result.isError ? "failed" : "completed" });
+				await notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${result.isError ? "error" : "ok"}: ${result.content.map(p => p.text).join(" ")}` } });
+			} else if ("sleep" in step) {
 				const { promise, resolve } = Promise.withResolvers<void>();
 				prompting.resolve = resolve;
 				const timer = setTimeout(resolve, Number(step.sleep));
@@ -215,7 +233,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 		case "session/new": {
 			if (scenario.authRequired) throw new RpcFailure(-32000, "Authentication required");
 			const sessionId = `mock-${++sessionCounter}`;
-			const state = newState();
+			const state = newState(params);
 			sessions.set(sessionId, state);
 			// Like agy: the context usage follows the session/new response (never a later prompt's).
 			afterResponse.push(() => notify(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1048576 }));
@@ -226,7 +244,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 			const sessionId = String(params.sessionId);
 			const known = (scenario.sessions ?? []).some(s => s.sessionId === sessionId) || sessions.has(sessionId) || sessionId.startsWith("mock-");
 			if (!known) throw new RpcFailure(-32002, `Resource not found: ${sessionId}`);
-			const state = newState(); // like agy 1.5.29: model/level are not restored
+			const state = newState(params); // like agy 1.5.29: model/level are not restored
 			sessions.set(sessionId, state);
 			if (method === "session/load") await notify(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "earlier" } });
 			return setup(sessionId, state);
@@ -238,7 +256,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 			const source = String(params.sessionId);
 			if (!sessions.has(source) && !source.startsWith("mock-")) throw new RpcFailure(-32002, `Resource not found: ${source}`);
 			const sessionId = `mock-${++sessionCounter}`;
-			const state = newState();
+			const state = newState(params);
 			sessions.set(sessionId, state);
 			return setup(sessionId, state);
 		}

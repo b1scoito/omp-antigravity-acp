@@ -14,6 +14,8 @@
  */
 
 import { createHash } from "node:crypto";
+import type { Tool } from "@oh-my-pi/pi-ai";
+import { NativeMcp, SERVER_NAME } from "./native-mcp.ts";
 import { join } from "node:path";
 import { AgyError, type AgyErrorRecord, asAgyError } from "../acp/errors.ts";
 import type {
@@ -109,6 +111,7 @@ export class LiveSession {
 	commands: Array<{ name: string; description?: string }> = [];
 	turn: ActiveTurn | undefined;
 	workers?: WorkerObserver;
+	native?: NativeMcp;
 	/** Input the running turn's current OMP message answers (not yet in `digest`). */
 	segment: ContentBlock[] = [];
 	unsettled: Promise<unknown> | undefined;
@@ -200,6 +203,7 @@ export class LiveSession {
 	detach(): void {
 		this.#detach();
 		this.workers?.close();
+		this.native?.close();
 		this.phase = "closed";
 	}
 }
@@ -434,15 +438,15 @@ export class SessionManager {
 	 * The live session for an OMP session, created or restored as needed. `payload` is the newest
 	 * Antigravity payload on the OMP branch being continued (undefined when none).
 	 */
-	prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig, workspace: readonly string[] = []): Promise<PrepareResult> {
+	prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig, workspace: readonly string[] = [], tools: readonly Tool[] = []): Promise<PrepareResult> {
 		const inflight = this.#preparing.get(ompSessionId);
 		if (inflight) return inflight;
-		const run = this.#prepare(ompSessionId, cwd, payload, config, workspace).finally(() => this.#preparing.delete(ompSessionId));
+		const run = this.#prepare(ompSessionId, cwd, payload, config, workspace, tools).finally(() => this.#preparing.delete(ompSessionId));
 		this.#preparing.set(ompSessionId, run);
 		return run;
 	}
 
-	async #prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig, workspace: readonly string[]): Promise<PrepareResult> {
+	async #prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig, workspace: readonly string[], tools: readonly Tool[]): Promise<PrepareResult> {
 		const reasons: string[] = [];
 		const current = this.#sessions.get(ompSessionId);
 		/** The branch ends past (or beside) where the conversation is now: continue from its own turn. */
@@ -462,7 +466,9 @@ export class SessionManager {
 		}
 		const runtime = await this.acquire(cwd, config);
 		const caps = runtime.initialize.agentCapabilities;
-		const setup: SessionSetup = { mcpServers: await this.#mcpServers(cwd, config, runtime), additionalDirectories: workspace };
+		const setup = { mcpServers: await this.#mcpServers(cwd, config, runtime), additionalDirectories: workspace, tools };
+		if (tools.length && !caps?.mcpCapabilities?.http) throw new AgyError("protocol", "OMP tools require an Antigravity runtime with HTTP MCP support.");
+		if (tools.length && setup.mcpServers.some(s => s.name === SERVER_NAME)) throw new AgyError("protocol", `MCP server name ${SERVER_NAME} is reserved for OMP tools.`);
 
 		if (payload && config.restoreSessions) {
 			const head = this.#heads[payload.sessionId];
@@ -566,6 +572,26 @@ export class SessionManager {
 	}
 
 	async #open(
+		ompSessionId: string,
+		cwd: string,
+		runtime: AgyRuntime,
+		origin: SessionOrigin,
+		payload: AgyPayload | undefined,
+		setup: SessionSetup & { tools?: readonly Tool[] },
+	): Promise<LiveSession> {
+		const native = setup.tools?.length ? new NativeMcp(setup.tools) : undefined;
+		try {
+			const params = native ? { ...setup, mcpServers: [...(setup.mcpServers ?? []), native.descriptor] } : setup;
+			const session = await this.#connect(ompSessionId, cwd, runtime, origin, payload, params);
+			session.native = native;
+			return session;
+		} catch (error) {
+			native?.close();
+			throw error;
+		}
+	}
+
+	async #connect(
 		ompSessionId: string,
 		cwd: string,
 		runtime: AgyRuntime,
@@ -697,7 +723,7 @@ export class SessionManager {
 			}
 			session.unsettled = undefined;
 		}
-		const turn = new ActiveTurn(session.runtime, session.agySessionId, sink, config.timeouts, ask);
+		const turn = new ActiveTurn(session.runtime, session.agySessionId, sink, config.timeouts, ask, session.native);
 		session.turn = turn;
 		session.segment = prompt;
 		session.phase = "running";

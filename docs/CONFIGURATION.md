@@ -9,7 +9,7 @@ Configuration is optional. Two JSON files are merged over the defaults
 | `<project>/.omp/antigravity-acp.json` | project overrides that can only narrow behaviour |
 
 A project file comes from whatever repository is checked out, so it cannot set `agyPath`, `agyArgs`,
-`dangerouslySkipPermissions`, `disableAutoUpdate`, `envDeny`, `diagnostics`, `maxProcesses` or
+`dangerouslySkipPermissions`, `disableAutoUpdate`, `envDeny`, `diagnostics`, `ompTools`, `maxProcesses` or
 `maxFrameBytes`; it may set `mode` only to `default` or `plan`, and may enable but not disable
 `sandbox`. Unknown keys and wrong types are errors, reported on the next turn and by
 `/antigravity doctor`.
@@ -26,6 +26,7 @@ A project file comes from whatever repository is checked out, so it cannot set `
 | `restoreSessions` | `true` | Continue the Antigravity conversation after OMP restarts. |
 | `discoverOnStartup` | `true` | Discover models in the background at startup when none are cached or the installed `agy` version changed. |
 | `forwardMcpServers` | `true` | Give Antigravity sessions the MCP servers of OMP's own MCP configuration (`.omp/mcp.json`, `.omp/.mcp.json`, the profile's `mcp.json` / `.mcp.json`, root `mcp.json` / `.mcp.json`; `disabledServers`, `enabledServers`, `enabled`, `platforms`, `${VAR}` and `!command` values as in OMP). Servers using OMP-managed OAuth, `sse`, or `cwd` are skipped. A project config may only disable it. |
+| `ompTools` | `[]` | Global only. Offer selected active OMP tools via MCP: `task`, `wait`, `todo`, `read`, `write`, `edit`, `bash`, `grep`, `glob`. Main sessions only, not sandboxed sessions. Independent of forwarding external servers. Restart OMP after changes. While connected, replies stay open during Antigravity background waits regardless of `backgroundAfterMs`. |
 | `timeouts.startupMs` | 60 000 | Spawn + `initialize`. |
 | `timeouts.requestMs` | 30 000 | Each non-prompt request. |
 | `timeouts.firstEventMs` | 0 (off) | First output after a prompt. |

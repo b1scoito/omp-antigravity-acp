@@ -161,14 +161,11 @@ export class MessageWriter implements TurnSink {
 				call.arguments = { i: summary, ...mapped.arguments };
 			}
 			(call as ToolCall & Record<symbol, true>)[executedMarker] = true;
-			this.output.content.push(call);
-			const contentIndex = this.output.content.length - 1;
 			this.#pendingTools.set(event.id, call);
 			const questions = askQuestionsOf(event);
 			if (questions) this.#asks.set(event.id, questions);
-			this.#stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
-			this.#stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(call.arguments), partial: this.output });
-			this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
+			this.#emitCall(call);
+			this.#options.live?.start?.(call);
 			this.#markOutput();
 			return;
 		}
@@ -315,6 +312,23 @@ export class MessageWriter implements TurnSink {
 		if (context) usage.contextTokens = context.used;
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 		if (this.#cost) calculateUsageCost(this.#cost, usage, this.output.timestamp);
+	}
+
+	#emitCall(call: ToolCall): void {
+		const contentIndex = this.output.content.push(call) - 1;
+		this.#stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
+		this.#stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(call.arguments), partial: this.output });
+		this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
+	}
+
+	/** Only an outstanding local MCP request is runnable. ACP's own calls stay marked resolved. */
+	requestTool(call: ToolCall, payload: AgyPayload, continues: string): void {
+		this.#settleTools(continues);
+		this.#emitCall(call);
+		this.#finished = true;
+		this.output.stopReason = "toolUse";
+		this.output.providerPayload = payload as unknown as AssistantMessage["providerPayload"];
+		this.#stream.push({ type: "done", reason: "toolUse", message: this.output });
 	}
 
 	/** `continues`: the Antigravity turn goes on in the next reply (calls still running say this). */

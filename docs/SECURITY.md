@@ -14,12 +14,18 @@
   discovery, `/antigravity refresh` and the doctor, plus optional headless predictions). `/login` runs the official `agy login` /
   `agy login --status`; the authorization code you paste goes to `agy`'s stdin only, and OMP stores
   a fixed marker string, never a credential. No telemetry.
-* **Unmodified harness.** No system-prompt override or append, no custom agent, no MCP tool
-  injection, no prompt rewriting beyond dropping OMP's date/cwd `<system-reminder>` and handing over OMP history
+* **Unmodified harness.** No system-prompt override or append and no custom agent. The extension
+  removes OMP-specific envelopes, passes workers their shared assignment context and hands over OMP history
   the conversation has not seen (a `<conversation_history>` block, marked as context). With native
   tool cards, changed open todos are part of this history: phase names, titles, progress and stable
   task references, not completed tasks or notes. Antigravity
   runs its own agent loop; OMP does not use it as an inference backend.
+* **Optional OMP tools.** `ompTools` is a global allowlist, empty by default. A main session with
+  active grants opens a loopback HTTP MCP server with a random per-session header. It checks the
+  conversation and an outstanding ACP announcement before handing the call to OMP. OMP applies
+  its own permissions and returns the tool result to Antigravity, including any data read by the
+  tool. These tools run in OMP, not Antigravity's sandbox. A `task` may use other models and their
+  own tool grants; `bash`, `edit` and `write` can change files. Enable only the tools you need.
 * **Worker monitors.** With native cards, the extension checks the current Antigravity conversation's
   local child descriptors and the latest step of each newly observed child's transcript under
   `~/.gemini/antigravity-cli/brain`. Only the worker label, activity and IDs are used for display;
@@ -43,7 +49,8 @@
 Everything the runtime sends is validated field by field before use (`src/runtime/parse.ts`);
 unknown update kinds are ignored, malformed ones dropped with a warning. Model ids are treated as
 opaque strings and never interpolated into commands. Tool titles, arguments and outputs are rendered
-as escaped inline code. Permission dialogs show only the tool's primitive input fields.
+as escaped inline code. Permission dialogs show primitive input fields, or the requested OMP
+tool and a bounded argument preview for the native MCP server.
 
 ## Permissions
 

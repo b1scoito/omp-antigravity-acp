@@ -62,6 +62,8 @@ export interface AgyConfig {
 	discoverOnStartup: boolean;
 	/** Give Antigravity sessions the MCP servers of OMP's own MCP configuration. */
 	forwardMcpServers: boolean;
+	/** OMP tools a main Antigravity session may request through MCP. Global opt-in only. */
+	ompTools: string[];
 	timeouts: Timeouts;
 	maxProcesses: number;
 	idleShutdownMs: number;
@@ -82,6 +84,7 @@ export const DEFAULT_CONFIG: AgyConfig = {
 	restoreSessions: true,
 	discoverOnStartup: true,
 	forwardMcpServers: true,
+	ompTools: [],
 	timeouts: {
 		startupMs: 60_000,
 		requestMs: 30_000,
@@ -182,6 +185,7 @@ const KEY_SCOPE: Record<string, boolean> = {
 	restoreSessions: false,
 	discoverOnStartup: false,
 	forwardMcpServers: false,
+	ompTools: true,
 	timeouts: false,
 	maxProcesses: true,
 	idleShutdownMs: false,
@@ -246,6 +250,15 @@ function applyLayer(base: AgyConfig, layer: Record<string, unknown>, path: strin
 			throw new ConfigError(`${path}: a project config cannot enable "forwardMcpServers"`);
 		}
 		next.forwardMcpServers = forward;
+	}
+	const tools = stringList(layer, "ompTools", path);
+	if (tools) {
+		for (const name of tools) {
+			if (!["todo", "task", "wait", "read", "write", "edit", "bash", "grep", "glob"].includes(name)) {
+				throw new ConfigError(`${path}: unsupported OMP tool "${name}"`);
+			}
+		}
+		next.ompTools = tools;
 	}
 	if (layer.timeouts !== undefined) {
 		if (!isRecord(layer.timeouts)) throw new ConfigError(`${path}: "timeouts" must be an object`);

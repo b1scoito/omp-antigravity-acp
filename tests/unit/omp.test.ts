@@ -248,6 +248,16 @@ describe("approval policy (OMP settings decide Antigravity requests)", () => {
 });
 
 describe("permissions", () => {
+	test("an OMP MCP approval names the tool and displays the actual request, not a bash placeholder", () => {
+		const result = describeRequest({
+			sessionId: "s", options: [],
+			toolCall: { toolCallId: "m", name: "call_mcp_tool", kind: "execute", rawInput: {
+				ServerName: "omp_native", ToolName: "omp_read", Arguments: { path: "marker.txt" },
+			} },
+		});
+		expect(result.title).toBe("OMP MCP: omp_read");
+		expect(result.details).toContain("marker.txt");
+	});
 	test("permission descriptions use the tool's own fields only", () => {
 		const { title, details } = describeRequest({
 			sessionId: "s",

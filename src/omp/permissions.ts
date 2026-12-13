@@ -9,6 +9,8 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { PermissionOption, RequestPermissionRequest, RequestPermissionResponse } from "../acp/types.ts";
 import type { PermissionAsker } from "../sessions/turn.ts";
 import { isRecord } from "../util/guards.ts";
+import { SERVER_NAME } from "../sessions/native-mcp.ts";
+import { scrubSecrets } from "../diagnostics/redact.ts";
 import { type ApprovalSettings, decideApproval, hostApprovalSettings, ompEquivalent } from "./approval-policy.ts";
 
 const CANCELLED: RequestPermissionResponse = { outcome: { outcome: "cancelled" } };
@@ -22,10 +24,14 @@ const MAX_DETAIL = 2_000;
 /** Human-readable request details: the tool's own command/path fields, never the whole raw payload. */
 export function describeRequest(request: RequestPermissionRequest): { title: string; details: string } {
 	const call = request.toolCall;
+	const input = call.rawInput;
+	if (call.name === "call_mcp_tool" && isRecord(input) && input.ServerName === SERVER_NAME && typeof input.ToolName === "string") {
+		const details = scrubSecrets(JSON.stringify(input.Arguments ?? {}));
+		return { title: `OMP MCP: ${input.ToolName}`, details: details.length > MAX_DETAIL ? `${details.slice(0, MAX_DETAIL)}…` : details };
+	}
 	const tool = ompEquivalent(call.kind).tool;
 	const title = `${tool.charAt(0).toUpperCase()}${tool.slice(1)}: ${call.title ?? call.toolCallId}`;
 	const lines: string[] = [];
-	const input = call.rawInput;
 	if (isRecord(input)) {
 		for (const [key, value] of Object.entries(input)) {
 			if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {

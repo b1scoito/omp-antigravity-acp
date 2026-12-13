@@ -99,7 +99,39 @@ Antigravity's tool calls are shown with OMP's own tool cards:
 
 These calls run inside Antigravity. OMP displays them and never runs them itself.
 
+### Let Antigravity request OMP tools
+
+For native jobs, waits and phased todos **with Gemini as the main model**, add this to your
+global `~/.omp/agent/antigravity-acp/config.json` and restart OMP:
+
+```json
+{ "ompTools": ["task", "wait", "todo", "read", "write"] }
+```
+
+Ask explicitly, for example: “Use `omp_todo` to show my existing list, then use `omp_task` to
+delegate the first open item and `omp_wait` for the result.” `omp_read` and `omp_write` include
+OMP paths such as `agent://`. Only grant tools you want Antigravity to use.
+
+These are optional tools on the `omp_native` MCP server. OMP validates, approves and executes
+them in the current session. Antigravity still chooses tools and can use its own instead.
+The bridge is off by default, unavailable to workers and disabled with `sandbox: true`.
+
 ### Workers and model switches
+
+To run Gemini **as an OMP worker**, keep a model that calls OMP tools (e.g. Astra or Google AI
+Ultra) in the main session. Type `^` and pick the Antigravity model in the composer. For example:
+
+> Have ^agy/gemini-4-neon:low check the build output and report the first failure.
+
+OMP owns the Task job, workspace, transcript, progress and final result. Use **Agent Hub** (Alt+A)
+to message or stop it. The parent can follow up via `agent://<name>` even after restarting OMP
+for workers OMP can revive. Messages may wait for the current Antigravity turn to finish.
+
+Use general-purpose, plain-text tasks. The worker receives the shared task context and its
+assignment, not OMP's system prompt. Antigravity still runs the tools. Restricted or specialist
+workers and tasks requiring structured `yield` need a native OMP model. A headless worker
+cannot approve an interactive permission request. Stopping it cancels its ACP turn, not any
+independent workers Antigravity may have launched.
 
 Switching providers carries over conversation history, not running agents. Check **Agent Hub**
 (Alt+A) before starting replacements. Native OMP agents stay with OMP. Antigravity's newly
@@ -165,8 +197,8 @@ in `.omp/antigravity-acp.json`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.m
 
 ## Limitations
 
-- OMP's built-in tools, rules and system prompt do not apply to Antigravity turns (its MCP servers
-  do).
+- OMP's system prompt does not apply to Antigravity turns. Only tools explicitly requested via
+  the optional OMP MCP server run in OMP.
 - Antigravity does not send search or workflow results to the editor, so those cards show no result
   text.
 - Live tool output relies on an OMP host interface for provider-run tools. Without it, output shows

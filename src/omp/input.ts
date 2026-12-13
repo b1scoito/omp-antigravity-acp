@@ -58,6 +58,14 @@ export function isJobNotice(block: ContentBlock): boolean {
 function userText(text: string): string | undefined {
 	if (DATE_CWD_REMINDER.test(text) || OMP_PLAN_MODE.test(text)) return undefined;
 	const stripped = text.replace(STEERING_ENVELOPE, "");
+	// OMP relays a worker's final answer itself. Its alternative `write agent://…` is not
+	// available inside agy; a file write there would not reach the sender.
+	if (stripped.startsWith("<irc>\nIncoming IRC message from agent `")) {
+		return stripped.replace(
+			/\nIf response expected, reply via `write` \(`path: "agent:\/\/[^"\n]+"`, `content: "…"`\), when available; otherwise what you `yield` or say last this turn is delivered to `([^`\n]+)` when you stop\.[^\n]*\n<\/irc>\s*$/,
+			"\nOMP delivers your final reply to `$1` when you stop.\n</irc>",
+		);
+	}
 	return stripped.length > 0 ? stripped : undefined;
 }
 
@@ -82,7 +90,7 @@ export function userBlocks(message: Extract<Message, { role: "user" }>, imagesSu
 	return blocks;
 }
 
-export function extractInput(context: Context, imagesSupported: boolean): TurnInput {
+export function extractInput(context: Context, imagesSupported: boolean, continuingTool = false): TurnInput {
 	const messages = context.messages;
 	let start = messages.length;
 	while (start > 0) {
@@ -90,7 +98,7 @@ export function extractInput(context: Context, imagesSupported: boolean): TurnIn
 		if (!message || message.role === "assistant" || message.role === "toolResult") break;
 		start--;
 	}
-	if (start === messages.length) {
+	if (start === messages.length && !continuingTool) {
 		throw new AgyError(
 			"replay-refused",
 			"There is no new message to send to Antigravity: it keeps its own conversation, so a continuation without new input is not replayed.",

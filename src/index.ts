@@ -28,7 +28,7 @@ import { todoState } from "./omp/todos.ts";
 import { agyUsageProvider } from "./omp/usage.ts";
 import { applyProviderIcon } from "./omp/icon.ts";
 import { agyLogin } from "./omp/login.ts";
-import { providerConfig, providerModels, type ProviderDeps, steerReply } from "./omp/provider.ts";
+import { cancelPendingTool, providerConfig, providerModels, type ProviderDeps, steerReply } from "./omp/provider.ts";
 import { buildChildEnv } from "./runtime/process.ts";
 import { probeAgyVersion, resolveAgyBinary, runAgyCommand } from "./runtime/binary.ts";
 import { asAgyError } from "./acp/errors.ts";
@@ -256,9 +256,15 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		return { cancel: true };
 	});
 
+	pi.on("agent_end", (_event, ctx) => {
+		const id = sessionIdOf(ctx);
+		if (id) cancelPendingTool(state.manager, id);
+	});
+
 	pi.on("session_shutdown", async (_event, ctx) => {
 		const id = sessionIdOf(ctx);
 		if (id) {
+			cancelPendingTool(state.manager, id);
 			state.manager.release(id);
 			state.contexts.delete(id);
 			state.apis.delete(id);

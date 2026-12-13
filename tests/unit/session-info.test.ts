@@ -38,6 +38,14 @@ describe("Antigravity session info on OMP surfaces", () => {
 		expect(f.names).toEqual(["Fix CI", "Fix CI on Windows"]);
 	});
 
+	test("a worker's conversation title and mode do not replace OMP's agent identity", () => {
+		const f = fixture(undefined);
+		Object.assign(f.state.contexts.get("omp")!, { agent: { kind: "sub" } });
+		syncSessionInfo(f.state, f.session("Fix CI", "plan"));
+		expect(f.names).toEqual([]);
+		expect(f.statuses).toEqual([]);
+	});
+
 	test("a name the user gave the session is kept", () => {
 		const f = fixture("my name");
 		syncSessionInfo(f.state, f.session("Fix CI", "default"));

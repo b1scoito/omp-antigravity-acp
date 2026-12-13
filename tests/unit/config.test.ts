@@ -30,6 +30,13 @@ describe("config", () => {
 		expect(buildAcpArgs(config)).toEqual(["acp"]);
 	});
 
+	test("only the operator can grant named OMP tools over MCP", () => {
+		expect(loadConfig(files()).config.ompTools).toEqual([]);
+		expect(loadConfig(files({ ompTools: ["todo", "task"] })).config.ompTools).toEqual(["todo", "task"]);
+		expect(() => loadConfig(files({ ompTools: ["*"] }))).toThrow("unsupported OMP tool");
+		expect(() => loadConfig(files(undefined, { ompTools: ["bash"] }))).toThrow("global config");
+	});
+
 	test("global settings merge, project settings narrow", () => {
 		const paths = files({ agyPath: "/opt/agy", mode: "auto", timeouts: { inactivityMs: 1000 } }, { mode: "plan", sandbox: true, toolRendering: "hidden" });
 		const { config, sources } = loadConfig(paths);
