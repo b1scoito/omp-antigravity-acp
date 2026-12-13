@@ -30,9 +30,12 @@
   These tools run in OMP, not Antigravity's sandbox. A `task` may use other models and their
   own tool grants; `bash`, `edit` and `write` can change files. Enable only the tools you need.
 * **Worker monitors.** With native cards, the extension checks the current Antigravity conversation's
-  local child descriptors and the latest step of each newly observed child's transcript under
-  `~/.gemini/antigravity-cli/brain`. Only the worker label, activity and IDs are used for display;
-  the extension does not replay the task or send child transcripts to another model.
+  local child descriptors and newly recorded responses under `~/.gemini/antigravity-cli/brain`.
+  OMP stores the worker label, model, timing, usage, tool names, intent summaries, completion receipts and
+  the final reply (up to 16,000 characters) in the monitor transcript. It omits private reasoning,
+  system messages, command bodies, other tool arguments and tool outputs. `/antigravity reports`
+  reads the selected child's final reply locally. Neither path reruns the task or delivers another
+  result to the parent.
 * **Composer predictions.** When enabled in OMP, its prediction request runs in a fresh temporary
   workspace via the official CLI's headless stream mode. It receives up to eight recent user and
   assistant text messages (at most 2,000 characters each) and the prediction prompt over stdin, not

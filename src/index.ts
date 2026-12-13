@@ -91,7 +91,7 @@ function createState(pi: ExtensionAPI): ExtensionState {
 			observeWorkers: session => {
 				const ctx = state.contexts.get(session.ompSessionId);
 				if (!ctx || ctx.agent?.kind === "sub" || session.runtime.launch.config.toolRendering !== "native") return undefined;
-				return new WorkerMonitors(ctx, session.agySessionId);
+				return new WorkerMonitors(ctx, session.agySessionId, undefined, roster.roster);
 			},
 			mcpServers: async (cwd, config, runtime) => {
 				if (!config.forwardMcpServers) return [];

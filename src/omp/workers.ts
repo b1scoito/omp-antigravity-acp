@@ -8,7 +8,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAgentRunContext, ExtensionAgentStarted, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { SessionUpdate } from "../acp/types.ts";
-import { scrubSecrets } from "../diagnostics/redact.ts";
+import type { Roster } from "../models/roster.ts";
+import { finalReport, label, WorkerLog } from "./worker-log.ts";
 import { isRecord } from "../util/guards.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -20,21 +21,19 @@ const MISSING_MS = 30_000;
 type Host = Pick<ExtensionContext, "startAgent"> & { ui: Pick<ExtensionContext["ui"], "setStatus" | "notify"> };
 interface Monitor {
 	role: string;
-	activity: string;
-	logStamp?: string;
+	log: WorkerLog;
+	registering: boolean;
 	missingSince?: number;
 	agent?: ExtensionAgentRunContext;
 	handle?: ExtensionAgentStarted;
 }
 
 /** Never follow an agent-provided URI. Read a bounded, complete local record or wait for the next update. */
-function lastRecord(path: string, monitor?: Monitor): Record<string, unknown> | undefined {
+function lastRecord(path: string): Record<string, unknown> | undefined {
 	try {
 		if (realpathSync(path) !== path) return undefined;
 		const stat = statSync(path);
 		if (!stat.isFile() || !stat.size) return undefined;
-		const stamp = `${stat.mtimeMs}:${stat.size}`;
-		if (monitor?.logStamp === stamp) return undefined;
 		const fd = openSync(path, "r");
 		try {
 			const length = Math.min(stat.size, MAX_BYTES);
@@ -45,7 +44,6 @@ function lastRecord(path: string, monitor?: Monitor): Record<string, unknown> | 
 			if (stat.size > length && start === 0) return undefined;
 			const row: unknown = JSON.parse(text.slice(start));
 			if (!isRecord(row)) return undefined;
-			if (monitor) monitor.logStamp = stamp;
 			return row;
 		} finally {
 			closeSync(fd);
@@ -56,14 +54,44 @@ function lastRecord(path: string, monitor?: Monitor): Record<string, unknown> | 
 	}
 }
 
-function label(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	return scrubSecrets(Bun.stripANSI(value)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 80) || undefined;
+function children(dir: string): string[] {
+	try {
+		if (realpathSync(dir) !== dir) return [];
+		return readdirSync(dir).filter(name => name.endsWith(".json")).map(name => name.slice(0, -5)).filter(id => UUID.test(id));
+	} catch {
+		return [];
+	}
+}
+
+function logPath(brain: string, id: string): string {
+	return join(brain, id, ".system_generated", "logs", "transcript.jsonl");
+}
+
+const BRAIN = join(homedir(), ".gemini", "antigravity-cli", "brain");
+
+/** Old monitors may have parked without a transcript. Read just the selected child's final reply. */
+export async function showWorkerReport(ui: Pick<ExtensionContext["ui"], "select" | "notify">, parent: string, brain = BRAIN): Promise<void> {
+	if (!UUID.test(parent)) return;
+	const dir = join(brain, parent, ".system_generated", "subagents");
+	const entries = children(dir).flatMap(id => {
+		const d = lastRecord(join(dir, `${id}.json`));
+		if (d?.conversationId !== id || !isRecord(d.subagentDescriptor)) return [];
+		const role = label(d.subagentDescriptor.role) ?? "Worker";
+		return [{ id, title: `${role} · ${id.slice(0, 8)}`, step: typeof d.spawnStepIndex === "number" ? d.spawnStepIndex : -1 }];
+	}).sort((a, b) => b.step - a.step);
+	if (!entries.length) return ui.notify("No local Antigravity workers for this conversation.", "info");
+	const selected = await ui.select("Antigravity worker reports", entries.map(entry => entry.title));
+	const entry = entries.find(e => e.title === selected);
+	if (!entry) return;
+	const step = lastRecord(logPath(brain, entry.id));
+	const report = step && finalReport(step);
+	ui.notify(`${entry.title}\n${report ?? "No final reply recorded. The worker may still be running."}`, "info");
 }
 
 export class WorkerMonitors {
 	readonly #host: Host;
 	readonly #brain: string;
+	readonly #roster?: Roster;
 	readonly #dir: string;
 	readonly #seen = new Set<string>();
 	readonly #active = new Map<string, Monitor>();
@@ -72,22 +100,14 @@ export class WorkerMonitors {
 	#closed = false;
 	#status: string | undefined;
 
-	constructor(host: Host, parent: string, brain = join(homedir(), ".gemini", "antigravity-cli", "brain")) {
+	constructor(host: Host, parent: string, brain = BRAIN, roster?: Roster) {
+		this.#roster = roster;
 		this.#host = host;
 		this.#brain = brain;
 		this.#dir = join(brain, parent, ".system_generated", "subagents");
 		// A restarted CLI can leave ALIVE descriptors behind. Never claim them as new launches.
 		if (!UUID.test(parent)) this.#closed = true;
-		else for (const id of this.#children()) this.#seen.add(id);
-	}
-
-	#children(): string[] {
-		try {
-			if (realpathSync(this.#dir) !== this.#dir) return [];
-			return readdirSync(this.#dir).filter(name => name.endsWith(".json")).map(name => name.slice(0, -5)).filter(id => UUID.test(id));
-		} catch {
-			return [];
-		}
+		else for (const id of children(this.#dir)) this.#seen.add(id);
 	}
 
 	get count(): number {
@@ -95,7 +115,7 @@ export class WorkerMonitors {
 	}
 
 	summary(): string[] {
-		return Array.from(this.#active, ([id, worker]) => `${worker.role} (${id.slice(0, 8)}): ${worker.activity}`);
+		return Array.from(this.#active, ([id, worker]) => `${worker.role} (${id.slice(0, 8)}): ${worker.log.activity}`);
 	}
 
 	update(event: SessionUpdate): void {
@@ -111,13 +131,13 @@ export class WorkerMonitors {
 	refresh(): void {
 		if (this.#closed) return;
 		if (Date.now() < this.#discoverUntil) {
-			for (const id of this.#children()) {
+			for (const id of children(this.#dir)) {
 				if (this.#seen.has(id)) continue;
 				const descriptor = lastRecord(join(this.#dir, `${id}.json`));
 				if (descriptor?.conversationId !== id || descriptor.state !== "SUBAGENT_STATE_ALIVE" || !isRecord(descriptor.subagentDescriptor)) continue;
 				this.#seen.add(id);
 				const role = label(descriptor.subagentDescriptor.role) ?? `Worker ${id.slice(0, 8)}`;
-				const monitor: Monitor = { role, activity: "Started by Antigravity" };
+				const monitor: Monitor = { role, log: new WorkerLog(), registering: !!this.#host.startAgent };
 				this.#active.set(id, monitor);
 				void this.#register(id, monitor);
 			}
@@ -133,22 +153,15 @@ export class WorkerMonitors {
 				continue;
 			}
 			monitor.missingSince = undefined;
-			const step = lastRecord(join(this.#brain, id, ".system_generated", "logs", "transcript.jsonl"), monitor);
-			const calls = Array.isArray(step?.tool_calls) ? step.tool_calls : [];
-			// ALIVE also means an idle child can receive messages. A final assistant response
-			// without a tool call ends this run; a completed individual tool never does.
-			const answered = step?.type === "PLANNER_RESPONSE" && step.status === "DONE" && !calls.length && typeof step.content === "string" && step.content.trim();
-			if (answered || (typeof descriptor.state === "string" && descriptor.state !== "SUBAGENT_STATE_ALIVE")) {
+			// startAgent opens the transcript asynchronously. Don't consume a fast worker's
+			// last response before there is an agent to record it.
+			if (monitor.registering && !monitor.agent) continue;
+			this.#report(id, monitor);
+			// ALIVE can mean idle. Flush the final reply before parking without a second delivery.
+			if (monitor.log.answered || (typeof descriptor.state === "string" && descriptor.state !== "SUBAGENT_STATE_ALIVE")) {
 				this.#active.delete(id);
 				void monitor.handle?.close();
-				continue;
 			}
-			if (!step || typeof step.step_index !== "number") continue;
-			const tool = isRecord(calls[0]) ? label(calls[0].name) : undefined;
-			const activity = `Step ${step.step_index} · ${tool ?? label(step.type)?.toLowerCase().replaceAll("_", " ") ?? "working"}`;
-			if (activity === monitor.activity) continue;
-			monitor.activity = activity;
-			monitor.agent?.setActivity(activity);
 		}
 		const status = this.#active.size ? `Antigravity workers: ${this.#active.size}` : undefined;
 		if (status !== this.#status) {
@@ -161,6 +174,13 @@ export class WorkerMonitors {
 		}
 	}
 
+	#report(id: string, monitor: Monitor, initial = false): void {
+		const messages = monitor.log.read(logPath(this.#brain, id), this.#roster);
+		if (!monitor.agent || monitor.agent.signal.aborted) return;
+		if (messages.length) monitor.agent.append(messages);
+		if (initial || messages.length) monitor.agent.setActivity(monitor.log.activity);
+	}
+
 	async #register(id: string, monitor: Monitor): Promise<void> {
 		if (!this.#host.startAgent) return;
 		try {
@@ -168,7 +188,7 @@ export class WorkerMonitors {
 				name: `Agy-${monitor.role}`, agent: "antigravity", description: `${monitor.role} (monitor only)`,
 			}, agent => {
 				monitor.agent = agent;
-				agent.setActivity(monitor.activity);
+				if (this.#active.has(id)) this.#report(id, monitor, true);
 				// close() cancels only the monitor job, suppressing delivery of a second result.
 				const stopped = Promise.withResolvers<string>();
 				const stop = () => {
@@ -186,6 +206,8 @@ export class WorkerMonitors {
 		} catch {
 			// The job cap can prevent registering a monitor; the status count still includes it.
 			if (this.#active.has(id)) this.#host.ui.notify(`Antigravity started ${monitor.role}, but OMP could not register its monitor. Do not launch it again.`, "warning");
+		} finally {
+			monitor.registering = false;
 		}
 	}
 

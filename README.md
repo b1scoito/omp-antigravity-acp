@@ -141,8 +141,9 @@ independent workers Antigravity may have launched.
 Switching providers carries over conversation history, not running agents. Check **Agent Hub**
 (Alt+A) before starting replacements. Native OMP agents stay with OMP. Antigravity's newly
 observed workers appear as `Agy-` monitors and in `/antigravity status` when the CLI exposes
-their local records. Each monitor shows the last observed step, not a second execution.
-A missing monitor does not prove that work has stopped.
+their local records. Open the monitor's transcript for reported tool activity and the final reply.
+Agent Hub counts observed model responses and tools and shows recorded usage at known list prices.
+These are observations, not a second execution. A missing monitor does not prove that work has stopped.
 
 Stopping a monitor or interrupting a parent reply **does not stop an Antigravity worker**.
 Use Antigravity to manage its workers. `/antigravity restart` stops the extension's runtimes,
@@ -163,6 +164,7 @@ interrupting all their conversations. The monitors do not support Agent Hub chat
 | `/antigravity compact` | Run Antigravity's `/compact` (same as `/compact`). |
 | `/antigravity delegate <task>` | Run a task on Antigravity in the Agent Hub. |
 | `/antigravity status` | Model, level, mode, context use and last error. |
+| `/antigravity reports` | Pick a local worker from this conversation to read its final reply, including workers parked by earlier versions. |
 | `/antigravity refresh` | Discover models again. |
 | `/antigravity doctor` | Write a diagnostics report to `~/.omp/agent/antigravity-acp/doctor.md`. |
 | `/antigravity restart` | Stop the Antigravity processes. They start again on the next message. |

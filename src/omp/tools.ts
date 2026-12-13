@@ -352,6 +352,12 @@ function textResult(event: ToolEvent, toolName: string, text = event.output): To
 const COMMAND_HEADER = /^(?:(The tool's output was truncated[^\n]*\n\nHere is a preview with the middle of the output truncated:\n))?(?:Duration: ([^\n]+)\n)?Command exited with code (-?\d+)\.(?:\n\n(?:Command output:\n|No output from the command\.\s*$)|\s*$)/;
 const DURATION = /^(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)$/;
 
+/** Parse only the CLI's status header; a monitor must not copy the command's output. */
+export function commandExitCode(text: string): number | undefined {
+	const header = COMMAND_HEADER.exec(text);
+	return header ? Number(header[3]) : undefined;
+}
+
 function commandOutput(raw: string) {
 	const text = raw.replaceAll("\r\n", "\n");
 	const header = COMMAND_HEADER.exec(text);

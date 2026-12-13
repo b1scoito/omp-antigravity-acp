@@ -16,6 +16,8 @@ import { startDelegate } from "./agent-hub.ts";
 import { todoState } from "./todos.ts";
 import { PROVIDER_ID } from "./ids.ts";
 import { type ExtensionState, sessionIdOf } from "./state.ts";
+import { showWorkerReport } from "./workers.ts";
+import { isAgyPayload } from "../sessions/manager.ts";
 
 interface Subcommand {
 	name: string;
@@ -35,6 +37,7 @@ const SUBCOMMANDS: Subcommand[] = [
 	{ name: "send", description: "Send text to Antigravity verbatim", argument: "Text (e.g. /goal …)" },
 	{ name: "delegate", description: "Run a task on Antigravity in the Agent Hub", argument: "Task" },
 	{ name: "status", description: "Runtime, session and model status" },
+	{ name: "reports", description: "Read a local Antigravity worker's final reply" },
 	{ name: "refresh", description: "Re-discover Antigravity models" },
 	{ name: "doctor", description: "Diagnostics report" },
 	{ name: "restart", description: "Stop Antigravity runtimes (they restart on next use)" },
@@ -107,6 +110,21 @@ async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionC
 		case "status":
 			ctx.ui.notify(statusText(state, ompSessionId), "info");
 			return;
+		case "reports": {
+			const session = ompSessionId ? state.manager.session(ompSessionId) : undefined;
+			if (session) return showWorkerReport(ctx.ui, session.agySessionId);
+			// A resumed OMP session has no live ACP connection until the first prompt.
+			const branch = ctx.sessionManager.getBranch();
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const entry = branch[i];
+				if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
+				const saved: unknown = entry.message.providerPayload;
+				if (!isAgyPayload(saved)) continue;
+				if (saved.cwd === ctx.cwd) return showWorkerReport(ctx.ui, saved.sessionId);
+				break;
+			}
+			return ctx.ui.notify("No Antigravity conversation in this workspace on the current branch.", "info");
+		}
 		case "refresh":
 			return refresh(state, ctx);
 		case "doctor":
