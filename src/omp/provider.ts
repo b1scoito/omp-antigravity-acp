@@ -355,6 +355,9 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					const command = fresh[0]?.type === "text" && fresh[0].text.trimStart().startsWith("/");
 					const todos = !command && ctx && config.toolRendering === "native" ? todoState(branchOf(ctx)) : undefined;
 					const open = todos && todoHandoff(todos.restorable ?? todos.latest);
+					if (ctx && history.some(m => m.role === "toolResult" && m.toolName === "task" && isRecord(m.details) && isRecord(m.details.async))) {
+						ctx.ui.notify("OMP agents stay in Agent Hub (Alt+A). Antigravity cannot resume them; launching replacements can duplicate work.", "warning");
+					}
 					const built = buildHandoff(history, open !== session.lastTodoHandoff ? open : undefined);
 					const handoff = built && built.type === "text" && built.text !== session.lastHandoff ? built : undefined;
 					const prompt = handoff ? [handoff, ...fresh] : fresh;
@@ -386,6 +389,9 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					result = await deps.manager.runTurn(session, [{ type: "text", text: answerPrompt(answers) }], `${input.key}:answer-${round}`, writer, asker, options?.signal, config);
 					payload = result.payload;
 					writer.addUsage(result.usage, session.usage);
+				}
+				if (result.outcome === "cancelled" && session.workers?.count) {
+					ctx?.ui.notify("Stopping the reply may leave Antigravity workers running. Check /antigravity status before restarting work.", "warning");
 				}
 				if (result.outcome === "completed") {
 					// Always a normal stop (also at agy's max_tokens): OMP's "length" recovery would drop the

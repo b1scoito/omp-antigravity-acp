@@ -91,13 +91,25 @@ Antigravity's tool calls are shown with OMP's own tool cards:
 | `update_steps` | todo: a first plan can start an empty list. With an existing OMP list, only a matching title or explicit task reference advances a task. Short goals never replace the list or add a separate phase. |
 | `ask_question` | OMP's ask dialog; the answer continues the reply |
 | `manage_task`, `manage_subagents`, `swarm` | Antigravity task actions show the action and task ID, not an OMP job link. Only output shared by Antigravity appears. `swarm add` shows as task. |
-| `invoke_subagent`, `schedule` | task |
+| `invoke_subagent`, `schedule` | task launch or scheduling receipt, not a completion report |
 | `run_workflow` | eval (Python) |
 | `search_web` | web search |
 | `send_message` | write to `agent://<id>` |
 | `define_subagent` | write of `agents/<name>.md` |
 
 These calls run inside Antigravity. OMP displays them and never runs them itself.
+
+### Workers and model switches
+
+Switching providers carries over conversation history, not running agents. Check **Agent Hub**
+(Alt+A) before starting replacements. Native OMP agents stay with OMP. Antigravity's newly
+observed workers appear as `Agy-` monitors and in `/antigravity status` when the CLI exposes
+their local records. Each monitor shows the last observed step, not a second execution.
+A missing monitor does not prove that work has stopped.
+
+Stopping a monitor or interrupting a parent reply **does not stop an Antigravity worker**.
+Use Antigravity to manage its workers. `/antigravity restart` stops the extension's runtimes,
+interrupting all their conversations. The monitors do not support Agent Hub chat or revival.
 
 ### Commands
 

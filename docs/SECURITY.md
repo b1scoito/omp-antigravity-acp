@@ -20,6 +20,10 @@
   tool cards, changed open todos are part of this history: phase names, titles, progress and stable
   task references, not completed tasks or notes. Antigravity
   runs its own agent loop; OMP does not use it as an inference backend.
+* **Worker monitors.** With native cards, the extension checks the current Antigravity conversation's
+  local child descriptors and the latest step of each newly observed child's transcript under
+  `~/.gemini/antigravity-cli/brain`. Only the worker label, activity and IDs are used for display;
+  the extension does not replay the task or send child transcripts to another model.
 * **Composer predictions.** When enabled in OMP, its prediction request runs in a fresh temporary
   workspace via the official CLI's headless stream mode. It receives up to eight recent user and
   assistant text messages (at most 2,000 characters each) and the prediction prompt over stdin, not

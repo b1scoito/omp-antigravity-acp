@@ -88,6 +88,14 @@ export type SessionPhase = "idle" | "configuring" | "running" | "closed";
 
 export type SessionOrigin = "new" | "resume" | "load" | "fork";
 
+/** A host's read-only view of workers launched by this ACP conversation. */
+export interface WorkerObserver {
+	readonly count: number;
+	summary(): string[];
+	update(event: SessionUpdate): void;
+	close(): void;
+}
+
 export class LiveSession {
 	readonly ompSessionId: string;
 	readonly agySessionId: string;
@@ -100,6 +108,7 @@ export class LiveSession {
 	title: string | undefined;
 	commands: Array<{ name: string; description?: string }> = [];
 	turn: ActiveTurn | undefined;
+	workers?: WorkerObserver;
 	/** Input the running turn's current OMP message answers (not yet in `digest`). */
 	segment: ContentBlock[] = [];
 	unsettled: Promise<unknown> | undefined;
@@ -169,6 +178,7 @@ export class LiveSession {
 				break;
 		}
 		if (before.mode !== this.state.mode || before.title !== this.title) this.#onInfo(this);
+		this.workers?.update(update);
 		this.turn?.handleUpdate(update);
 	}
 
@@ -189,6 +199,7 @@ export class LiveSession {
 
 	detach(): void {
 		this.#detach();
+		this.workers?.close();
 		this.phase = "closed";
 	}
 }
@@ -210,6 +221,7 @@ export interface ManagerDeps {
 	recordError(error: AgyErrorRecord): void;
 	/** The conversation's title or mode changed (Antigravity's own updates, or a selection here). */
 	onSessionInfo?(session: LiveSession): void;
+	observeWorkers?(session: LiveSession): WorkerObserver | undefined;
 	/** MCP servers for Antigravity sessions in `cwd` (OMP's own MCP configuration); none when absent. */
 	mcpServers?(cwd: string, config: AgyConfig, runtime: AgyRuntime): Promise<McpServer[]>;
 	/** Test seam: run this argv instead of the resolved `agy acp`. */
@@ -312,7 +324,7 @@ export class SessionManager {
 
 	#busy(runtime: AgyRuntime): boolean {
 		for (const session of this.#sessions.values()) {
-			if (session.runtime === runtime && (session.turn || session.unsettled || session.phase === "configuring")) return true;
+			if (session.runtime === runtime && (session.turn || session.unsettled || session.workers?.count || session.phase === "configuring")) return true;
 		}
 		return false;
 	}
@@ -593,6 +605,7 @@ export class SessionManager {
 			onContextWindow: (modelId, size) => this.#deps.roster.noteContextWindow(modelId, size),
 			onInfo: live => this.#deps.onSessionInfo?.(live),
 		});
+		session.workers = this.#deps.observeWorkers?.(session);
 		this.#sessions.set(ompSessionId, session);
 		return session;
 	}

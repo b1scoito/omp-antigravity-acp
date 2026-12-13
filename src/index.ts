@@ -23,6 +23,7 @@ import { registerCommands } from "./omp/commands.ts";
 import { PROVIDER_ID } from "./omp/ids.ts";
 import { ompMcpServers } from "./omp/mcp.ts";
 import { syncSessionInfo } from "./omp/session-info.ts";
+import { WorkerMonitors } from "./omp/workers.ts";
 import { todoState } from "./omp/todos.ts";
 import { agyUsageProvider } from "./omp/usage.ts";
 import { applyProviderIcon } from "./omp/icon.ts";
@@ -87,6 +88,11 @@ function createState(pi: ExtensionAPI): ExtensionState {
 				state.lastError = error;
 			},
 			onSessionInfo: session => syncSessionInfo(state, session),
+			observeWorkers: session => {
+				const ctx = state.contexts.get(session.ompSessionId);
+				if (!ctx || ctx.agent?.kind === "sub" || session.runtime.launch.config.toolRendering !== "native") return undefined;
+				return new WorkerMonitors(ctx, session.agySessionId);
+			},
 			mcpServers: async (cwd, config, runtime) => {
 				if (!config.forwardMcpServers) return [];
 				const { servers, skipped } = await ompMcpServers({ cwd, agentDir, http: runtime.initialize.agentCapabilities?.mcpCapabilities?.http === true });
@@ -192,6 +198,11 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 	pi.on("session_switch", (_event, ctx) => track(ctx));
 	pi.on("before_agent_start", (_event, ctx) => {
 		track(ctx);
+		const id = sessionIdOf(ctx);
+		const workers = id && state.manager.session(id)?.workers;
+		if (workers && workers.count && ctx.model?.provider !== PROVIDER_ID) {
+			ctx.ui.notify(`${workers.count} Antigravity worker(s) may still be active. Check /antigravity status before dispatching replacements.`, "warning");
+		}
 	});
 	pi.on("turn_start", (_event, ctx) => {
 		track(ctx);

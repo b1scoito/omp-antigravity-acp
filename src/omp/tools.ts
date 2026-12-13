@@ -150,12 +150,7 @@ const SPECIAL_CALLS: Record<string, (input: Record<string, unknown>, event: Tool
 		const id = shortTaskId(stringField(input, ["TaskId"]));
 		return { name: "manage_task", arguments: id ? { ...input, TaskId: id } : input };
 	},
-	manage_subagents: input => {
-		const action = (stringField(input, ["Action"]) ?? "list").toLowerCase();
-		const ids = strings(input.ConversationIds);
-		if (!STOP_ACTIONS[action] || !ids.length) return { name: "manage_subagents", arguments: input };
-		return { name: "write", arguments: { path: `proc://${ids.join(",")}/kill`, content: "" } };
-	},
+	manage_subagents: input => ({ name: "manage_subagents", arguments: input }),
 	// A timer or cron job that prompts Antigravity later: a background agent run.
 	schedule: input => ({ name: "task", arguments: { name: "schedule", agent: "timer", task: scheduleLabel(input) } }),
 	// A subagent run: OMP's task card.
@@ -399,6 +394,13 @@ function readDetails(text: string) {
 export function toOmpToolResult(event: ToolEvent, toolName: string): ToolResultMessage {
 	if (event.name && MANAGEMENT_TOOLS[event.name] && toolName !== "task") return managementResult(event, toolName);
 	if (toolName === "web_search") return searchResult(event);
+	if (toolName === "task" && event.status === "completed" && !event.output?.trim()) {
+		if (event.name === "invoke_subagent" || event.name === "swarm") {
+			const role = stringField(event.rawInput, ["Role", "name"]);
+			return textResult(event, toolName, `Antigravity accepted the launch${role ? `: ${role}` : ""}. This is not a completion report.`);
+		}
+		if (event.name === "schedule") return textResult(event, toolName, "Scheduled by Antigravity.");
+	}
 	if (toolName === "task" || toolName === "eval" || event.name === "send_message" || event.name === "define_subagent") return textResult(event, toolName);
 	if (toolName === "edit" || toolName === "write") return fileResult(event, toolName);
 	if (toolName === "todo") return stepsResult(event);

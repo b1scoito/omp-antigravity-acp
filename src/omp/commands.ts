@@ -112,8 +112,8 @@ async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionC
 		case "doctor":
 			return doctor(state, ctx);
 		case "restart": {
-			const busy = state.manager.sessions.some(s => s.turn);
-			if (busy && !(await ctx.ui.confirm("Restart Antigravity", "A turn is running; restarting cancels it. Continue?"))) return;
+			const busy = state.manager.sessions.some(s => s.turn || s.workers?.count);
+			if (busy && !(await ctx.ui.confirm("Restart Antigravity", "Antigravity still has work in progress. Stop its runtimes and interrupt that work?"))) return;
 			await state.manager.shutdownAll();
 			ctx.ui.notify("Antigravity stopped; it starts again on the next prompt.", "info");
 			return;
@@ -213,6 +213,7 @@ function statusText(state: ExtensionState, ompSessionId: string | undefined): st
 			`Conversation ${session.agySessionId.slice(0, 8)}${session.title ? ` "${session.title}"` : ""}: ${session.turn ? "running" : session.phase}`,
 			`${session.state.model ?? "?"}${session.state.level ? ` · ${session.state.level}` : ""} · mode ${session.state.mode ?? "?"}${session.usage ? ` · ${Math.round((session.usage.used / session.usage.size) * 100)}% context` : ""}`,
 		);
+		if (session.workers?.count) lines.push("Antigravity workers (monitored, not controlled by OMP):", ...session.workers.summary());
 	}
 	if (state.lastError) lines.push(`Last error: ${state.lastError.message}`);
 	return lines.join("\n");

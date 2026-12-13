@@ -425,7 +425,7 @@ describe("MessageWriter", () => {
 		]);
 		expect(call("swarm", { action: "status" })).toEqual(["swarm", { action: "status" }]);
 		expect(call("swarm", { action: "kill", name: "fix-1" })).toEqual(["write", { path: "proc://fix-1/kill", content: "" }]);
-		expect(call("manage_subagents", { Action: "kill", ConversationIds: ["c1"] })).toEqual(["write", { path: "proc://c1/kill", content: "" }]);
+		expect(call("manage_subagents", { Action: "kill", ConversationIds: ["c1"] })).toEqual(["manage_subagents", { Action: "kill", ConversationIds: ["c1"] }]);
 		expect(call("manage_subagents", { Action: "list" })).toEqual(["manage_subagents", { Action: "list" }]);
 		expect(call("manage_task", { Action: "kill", TaskId: "conv/task-2" })).toEqual(["manage_task", { Action: "kill", TaskId: "task-2" }]);
 		expect(call("manage_task", { Action: "send_input", TaskId: "conv/task-2", Input: "y" })).toEqual(["manage_task", { Action: "send_input", TaskId: "task-2", Input: "y" }]);
@@ -450,8 +450,8 @@ describe("MessageWriter", () => {
 			w.tool({ ...event, phase: "end", status: "completed", output: event.name === "search_web" ? "Bun is a runtime." : "" });
 		}
 		expect(results.map(r => [r.toolName, r.content, r.details])).toEqual([
-			["write", [{ type: "text", text: "Done" }], undefined],
-			["task", [{ type: "text", text: "Done" }], undefined],
+			["manage_subagents", [], undefined],
+			["task", [{ type: "text", text: "Scheduled by Antigravity." }], undefined],
 			["web_search", [{ type: "text", text: "Bun is a runtime." }], { response: { provider: "antigravity", answer: "Bun is a runtime.", searchQueries: ["bun"] } }],
 		]);
 	});
