@@ -73,6 +73,7 @@ function runReply(
 	deps: Setup,
 	messages: Message[],
 	liveSteering?: LiveSteering,
+	cursorExecHandlers?: unknown,
 ): Promise<Reply> {
 	const { promise, resolve } = Promise.withResolvers<Reply>();
 	const results: ToolResultMessage[] = [];
@@ -95,6 +96,7 @@ function runReply(
 		sessionId: "omp-1",
 		cwd: deps.cwd,
 		cursorOnToolResult: (result: ToolResultMessage) => results.push(result),
+		cursorExecHandlers,
 		...(liveSteering ? { liveSteering } : {}),
 	} as never);
 	return promise;
@@ -110,6 +112,65 @@ const prompts = (record: string) =>
 		.filter(message => message.method === "session/prompt").length;
 
 describe("replies across one Antigravity turn", () => {
+	test("a command killed after steering settles its original card without a second bash call", async () => {
+		const start = { update: { sessionUpdate: "tool_call", toolCallId: "compare", kind: "execute", title: "compare", status: "in_progress", rawInput: { CommandLine: "compare" } } };
+		const kill = { update: { sessionUpdate: "tool_call", toolCallId: "stop", name: "manage_task", status: "completed", rawInput: { Action: "kill", TaskId: "conv/task-28" } } };
+		const end = { update: { sessionUpdate: "tool_call_update", toolCallId: "compare", status: "failed", rawOutput: { exit_code: -1, output: "Command was terminated by signal or canceled." } } };
+		const deps = await setup({
+			"compare files": [start, { sleep: 2_000 }, endTurn],
+			"how is it going": [kill, end, end, chunk("Stopped.", "last"), endTurn],
+		});
+		const frames: unknown[] = [];
+		const bridge = { options: { emitEvent: (event: unknown) => frames.push(event) } };
+		const first = user("compare files", 1);
+		const pending = runReply(deps, [first], undefined, bridge);
+		const push = deps.sink.push;
+		deps.sink.push = event => {
+			push(event);
+			if (event.type === "toolcall_end") queueMicrotask(() => steerReply(deps.h.manager, "omp-1", [{ type: "text", text: "how is it going" }]));
+		};
+		const one = await pending;
+		expect(one.results).toMatchObject([{ toolCallId: "compare", details: { async: { state: "running", jobId: "job-1" } } }]);
+		const two = await runReply(deps, [first, one.message, ...one.results, user("how is it going", 2)], undefined, bridge);
+		expect(two.results).toMatchObject([{ toolCallId: "stop", toolName: "manage_task" }]);
+		expect(two.message.content.filter(block => block.type === "toolCall").map(block => block.name)).toEqual(["manage_task"]);
+		expect(frames).toMatchObject([
+			{ type: "tool_execution_end", toolName: "bash", toolCallId: "compare", result: { details: { async: { state: "running" } } } },
+			{ type: "tool_execution_update", toolName: "bash", toolCallId: "compare", partialResult: { isError: true, details: { exitCode: -1, async: { state: "cancelled", jobId: "job-1" } } } },
+		]);
+		expect(prompts(deps.record)).toBe(2);
+	});
+	test("short plans advance the original OMP list in place, including the saved cards", async () => {
+		const phases = [
+			{ name: "Build", tasks: Array.from({ length: 16 }, (_, i) => ({ content: `Stage ${i}`, status: i < 15 ? "completed" : "pending" })) },
+			{ name: "Release", tasks: [{ content: "Publish", status: "pending" }] },
+		];
+		const branch = [{ type: "custom", customType: "user_todo_edit", data: { phases } }];
+		const step = (id: string, title: string) => ({ update: {
+			sessionUpdate: "tool_call", name: "update_steps", title: "Run update_steps", kind: "other", toolCallId: id,
+			status: "completed", rawInput: { steps: [{ title, status: "done" }] },
+		} });
+		const deps = await setup({ "continue work": [step("a", "Ship everything"), step("b", "Stage 15"), step("c", "Publish"), endTurn] }, {}, branch);
+		const writes: string[][] = [];
+		const settled: string[] = [];
+		const bridge = {
+			todoSync: (snapshot: { todos: { content: string; status: string }[] }) => writes.push(snapshot.todos.filter(t => t.status === "completed").map(t => t.content)),
+			editSettled: (result: ToolResultMessage) => settled.push(result.toolCallId),
+		};
+		const out = await runReply(deps, [user("continue work")], undefined, bridge);
+		const inbound = readFileSync(deps.record, "utf8").trim().split("\n").map(line => JSON.parse(line) as { method: string; params: { prompt: { text: string }[] } });
+		const prompt = inbound.find(m => m.method === "session/prompt")?.params.prompt;
+		expect(prompt?.[0]?.text).toContain("Stage 15");
+		expect(prompt?.[0]?.text).not.toContain("Stage 14");
+		expect(prompt?.at(-1)?.text).toBe("continue work");
+		expect(settled).toEqual(["a"]);
+		expect(writes.map(tasks => tasks.length)).toEqual([16, 17]);
+		expect(out.results[0]?.details).toMatchObject({ op: "view", phases });
+		expect(out.results[2]?.details).toEqual({
+			op: "view", storage: "session",
+			phases: phases.map(phase => ({ ...phase, tasks: phase.tasks.map(t => ({ ...t, status: "completed" })) })),
+		});
+	});
 	test("waiting on background work ends the reply, shows the work as an OMP job, and the job wakes the reply that continues the turn", async () => {
 		const deps = await setup(
 			{
@@ -125,11 +186,12 @@ describe("replies across one Antigravity turn", () => {
 			{ backgroundAfterMs: 150 },
 		);
 		const first = user("watch ci", 1);
-		const one = await runReply(deps, [first]);
+		const frames: unknown[] = [];
+		const bridge = { options: { emitEvent: (event: unknown) => frames.push(event) } };
+		const one = await runReply(deps, [first], undefined, bridge);
 		expect(one.message.stopReason).toBe("stop");
 		expect(textOf(one.message)).toBe("Started the watcher.");
-		// The running call's card ends with a note, not a failure; the turn goes on.
-		expect(one.results).toMatchObject([{ toolCallId: "t1", isError: false }]);
+		expect(one.results).toMatchObject([{ toolCallId: "t1", isError: false, details: { async: { state: "running", jobId: "job-1" } } }]);
 		expect(isAgyPayload(one.message.providerPayload)).toBe(true);
 		expect(deps.jobs.map(job => job.label)).toEqual(["gh run watch"]);
 		// The job finishes with Antigravity's call: its result wakes OMP.
@@ -140,9 +202,11 @@ describe("replies across one Antigravity turn", () => {
 		const two = await runReply(deps, [first, one.message, ...one.results, notice]);
 		expect(two.message.stopReason).toBe("stop");
 		expect(textOf(two.message)).toBe("CI passed.");
-		// The finished call is shown with its output in the reply that continues the turn.
-		expect(two.message.content.some(block => block.type === "toolCall" && block.id === "t1:end")).toBe(true);
-		expect(two.results).toMatchObject([{ toolCallId: "t1:end", content: [{ type: "text", text: expect.stringContaining("CI green") }] }]);
+		expect(two.results).toEqual([]);
+		expect(frames.at(-1)).toMatchObject({
+			type: "tool_execution_update", toolCallId: "t1", toolName: "bash",
+			partialResult: { content: [{ text: "CI green" }], details: { async: { state: "completed", jobId: "job-1" } } },
+		});
 		// The wake-up notice never reaches Antigravity: still one prompt.
 		expect(prompts(deps.record)).toBe(1);
 	});

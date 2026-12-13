@@ -145,22 +145,16 @@ function scheduleLabel(input: Record<string, unknown>): string {
 
 /** Antigravity's agent-management tools, background work and messages as OMP's own cards. */
 const SPECIAL_CALLS: Record<string, (input: Record<string, unknown>, event: ToolEvent) => OmpToolCall | undefined> = {
-	// A background task check: OMP's job card (`wait`).
-	// Background work is read and stopped the way OMP's agents do it: `read proc://<id>`, `proc://`
-	// (the list), and a write to `proc://<id>/kill`.
+	// agy's task ids aren't OMP jobs. Show the real action, not a misleading proc:// link.
 	manage_task: input => {
-		const action = (stringField(input, ["Action"]) ?? "status").toLowerCase();
 		const id = shortTaskId(stringField(input, ["TaskId"]));
-		if (action === "list" || !id) return { name: "read", arguments: { path: "proc://" } };
-		if (STOP_ACTIONS[action]) return { name: "write", arguments: { path: `proc://${id}/kill`, content: "" } };
-		if (action === "send_input") return { name: "write", arguments: { path: `proc://${id}`, content: stringField(input, ["Input"]) ?? "" } };
-		return { name: "read", arguments: { path: `proc://${id}` } };
+		return { name: "manage_task", arguments: id ? { ...input, TaskId: id } : input };
 	},
 	manage_subagents: input => {
 		const action = (stringField(input, ["Action"]) ?? "list").toLowerCase();
-		if (action === "list") return { name: "read", arguments: { path: "proc://" } };
 		const ids = strings(input.ConversationIds);
-		return { name: "write", arguments: { path: `proc://${action === "kill_all" || ids.length === 0 ? "*" : ids.join(",")}/kill`, content: "" } };
+		if (!STOP_ACTIONS[action] || !ids.length) return { name: "manage_subagents", arguments: input };
+		return { name: "write", arguments: { path: `proc://${ids.join(",")}/kill`, content: "" } };
 	},
 	// A timer or cron job that prompts Antigravity later: a background agent run.
 	schedule: input => ({ name: "task", arguments: { name: "schedule", agent: "timer", task: scheduleLabel(input) } }),
@@ -179,9 +173,10 @@ const SPECIAL_CALLS: Record<string, (input: Record<string, unknown>, event: Tool
 	},
 	swarm: input => {
 		const action = stringField(input, ["action"]) ?? "status";
-		const name = stringField(input, ["name"]) ?? "worker";
-		if (STOP_ACTIONS[action]) return { name: "write", arguments: { path: `proc://${name}/kill`, content: "" } };
-		if (action !== "add") return { name: "read", arguments: { path: action === "status" ? "proc://" : `proc://swarm/${action}` } };
+		const target = stringField(input, ["name"]);
+		if (target && STOP_ACTIONS[action]) return { name: "write", arguments: { path: `proc://${target}/kill`, content: "" } };
+		if (action !== "add") return { name: "swarm", arguments: input };
+		const name = target ?? "worker";
 		const brief = stringField(input, ["brief"]) ?? "";
 		const slices = strings(input.tasks);
 		const copies = typeof input.n === "number" && input.n > 1 ? input.n : 1;
@@ -260,8 +255,9 @@ export function toOmpToolCall(event: ToolEvent): OmpToolCall {
 		return { name: "write", arguments: { path: filePath, content } };
 	}
 	if (event.kind === "execute") {
-		const command = stringField(event.rawInput, COMMAND_KEYS) ?? event.title;
-		return { name: "bash", arguments: { command } };
+		const command = stringField(input, COMMAND_KEYS) ?? event.title;
+		const cwd = stringField(input, ["Cwd", "cwd"]);
+		return { name: "bash", arguments: { command, ...(cwd ? { cwd } : {}) } };
 	}
 	if (event.kind === "read") {
 		const path = stringField(event.rawInput, PATH_KEYS) ?? event.paths[0];
@@ -281,7 +277,7 @@ function fileResult(event: ToolEvent, toolName: string): ToolResultMessage {
 	const [diff] = event.diffs ?? [];
 	const failed = event.status === "failed";
 	const rendered = diff && !failed ? editDiffString(diff.oldText ?? "", diff.newText, diff.path) : undefined;
-	const path = diff?.path ?? event.paths[0] ?? "";
+	const path = diff?.path ?? stringField(event.rawInput, PATH_KEYS) ?? event.paths[0] ?? "";
 	return {
 		role: "toolResult",
 		toolCallId: event.id,
@@ -299,13 +295,14 @@ function fileResult(event: ToolEvent, toolName: string): ToolResultMessage {
 }
 
 function stepsResult(event: ToolEvent): ToolResultMessage {
+	if (event.status === "failed") return textResult(event, "todo");
 	const tasks = stepsOf(event) ?? [];
 	return {
 		role: "toolResult",
 		toolCallId: event.id,
 		toolName: "todo",
 		content: [{ type: "text", text: tasks.map(t => `[${t.status === "completed" ? "x" : t.status === "in_progress" ? ">" : " "}] ${t.content}`).join("\n") }],
-		isError: event.status === "failed",
+		isError: false,
 		timestamp: Date.now(),
 		// `view` here: the plan updates the session's todo list through the host bridge (`liveBridge`, todos.ts).
 		details: { op: "view", phases: [{ name: PLAN_RESULT_PHASE, tasks }] },
@@ -315,60 +312,18 @@ function stepsResult(event: ToolEvent): ToolResultMessage {
 /** Actions of Antigravity's management tools that stop what they name. */
 const STOP_ACTIONS: Record<string, true> = { kill: true, kill_all: true, terminate: true, stop: true, cancel: true };
 
-/** A background job as OMP's `proc://` reads report it. */
-interface ProcJob {
-	id: string;
-	type: string;
-	status: "running" | "completed" | "failed" | "cancelled";
-	label: string;
-	durationMs: number;
-	resultText?: string;
-}
-
 /** `TaskId` as Antigravity reports it (`<conversation>/task-2`) without the conversation. */
 function shortTaskId(id: string | undefined): string | undefined {
 	return id?.split("/").at(-1) || undefined;
 }
 
-/** Management tools whose cards are `proc://` reads and kills. */
 const MANAGEMENT_TOOLS: Record<string, true> = { manage_task: true, manage_subagents: true, swarm: true };
 
-/**
- * Results of background-work management, in OMP's `proc://` read shape (`details.proc`) where the
- * card is a read. Antigravity names a task by id only, so a task's command is the newest command of
- * this reply still running (it runs long commands in the background).
- */
-/** A command of this reply still running. */
-export interface RunningCommand {
-	command: string;
-	startedAt: number;
-}
-
-function managementResult(event: ToolEvent, toolName: string, running: readonly RunningCommand[]): ToolResultMessage {
-	const input = isRecord(event.rawInput) ? event.rawInput : {};
-	const output = event.output?.trim() ?? "";
-	const failed = event.status === "failed";
-	const base = { role: "toolResult" as const, toolCallId: event.id, toolName, isError: failed, timestamp: Date.now() };
-	const action = (stringField(input, ["Action", "action"]) ?? "").toLowerCase();
-	if (toolName === "read" && event.name === "manage_task") {
-		const id = shortTaskId(stringField(input, ["TaskId"]));
-		if (id && action !== "list") {
-			const newest = running.at(-1);
-			const job: ProcJob = {
-				id,
-				type: "bash",
-				status: failed ? "failed" : newest ? "running" : "completed",
-				label: newest?.command ?? id,
-				durationMs: newest ? Date.now() - newest.startedAt : 0,
-				...(output ? { resultText: output } : {}),
-			};
-			return { ...base, content: [{ type: "text", text: output || `${id}: ${job.status}` }], details: { proc: { job, ...(output ? { log: output } : {}) } } };
-		}
-		const now = Date.now();
-		const jobs: ProcJob[] = running.map((r, i) => ({ id: `task-${i + 1}`, type: "bash", status: "running", label: r.command, durationMs: now - r.startedAt }));
-		return { ...base, content: [{ type: "text", text: output || (jobs.length ? jobs.map(j => `${j.id} ${j.label}`).join("\n") : "No background tasks.") }], ...(output ? {} : { details: { proc: { jobs } } }) };
-	}
-	return { ...base, content: [{ type: "text", text: output || (failed ? "Failed" : toolName === "write" ? "Done" : "No output") }] };
+/** ACP completion describes the query, not whether the task it queried has finished. */
+function managementResult(event: ToolEvent, toolName: string): ToolResultMessage {
+	const output = event.output?.trim() || stringField(event.rawOutput, ["output"]);
+	if (output || event.status === "failed" || toolName === "write") return textResult(event, toolName, output);
+	return { role: "toolResult", toolCallId: event.id, toolName, content: [], isError: false, timestamp: Date.now() };
 }
 
 function searchResult(event: ToolEvent): ToolResultMessage {
@@ -387,54 +342,87 @@ function searchResult(event: ToolEvent): ToolResultMessage {
 }
 
 /** Tools whose results are their own text (subagent launches, workflows, messages, definitions). */
-function textResult(event: ToolEvent, toolName: string): ToolResultMessage {
+function textResult(event: ToolEvent, toolName: string, text = event.output): ToolResultMessage {
 	return {
 		role: "toolResult",
 		toolCallId: event.id,
 		toolName,
-		content: [{ type: "text", text: event.output?.trim() || (event.status === "failed" ? "Failed" : "Done") }],
+		content: [{ type: "text", text: text?.trim() || (event.status === "failed" ? "Failed" : "Done") }],
 		isError: event.status === "failed",
 		timestamp: Date.now(),
 	};
 }
 
-/**
- * A command's own output, as OMP's bash card shows it: Antigravity wraps it in
- * "Duration: …\nCommand exited with code N.\n\nCommand output:\n…" (or "No output from the command.").
- */
-export function commandOutputText(raw: string): string {
-	const text = raw.replace(/\r\n/g, "\n");
-	const marker = text.indexOf("Command output:\n");
-	if (marker >= 0) return text.slice(marker + "Command output:\n".length);
-	return /^(?:Duration: [^\n]*\n)?Command exited with code -?\d+\.\s*(?:No output from the command\.)?\s*$/.test(text) ? "" : text;
+// Strip only agy's envelope, never a marker printed by the command itself.
+const COMMAND_HEADER = /^(?:(The tool's output was truncated[^\n]*\n\nHere is a preview with the middle of the output truncated:\n))?(?:Duration: ([^\n]+)\n)?Command exited with code (-?\d+)\.(?:\n\n(?:Command output:\n|No output from the command\.\s*$)|\s*$)/;
+const DURATION = /^(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)$/;
+
+function commandOutput(raw: string) {
+	const text = raw.replaceAll("\r\n", "\n");
+	const header = COMMAND_HEADER.exec(text);
+	const duration = header?.[2] && DURATION.exec(header[2]);
+	const wallTimeMs = duration
+		? Math.round(Number(duration[1] ?? 0) * 3600000 + Number(duration[2] ?? 0) * 60000 + Number(duration[3]) * (duration[4] === "ms" ? 1 : 1000))
+		: undefined;
+	let output = header ? (header[1] ?? "") + text.slice(header[0].length) : text;
+	// Git and similar tools overwrite percentage progress in place. Keep the final frame.
+	if (output.includes("\r")) output = output.replace(/^[^\r\n]*\d%[^\r\n]*\r(?=[^\r\n])/gm, "").replaceAll("\r", "\n");
+	return { output, exitCode: header ? Number(header[3]) : undefined, wallTimeMs };
 }
 
-/** `running`: commands of this reply still running (for background-task checks). */
-export function toOmpToolResult(event: ToolEvent, toolName: string, running: readonly RunningCommand[] = []): ToolResultMessage {
-	if (event.name && MANAGEMENT_TOOLS[event.name] && toolName !== "task") return managementResult(event, toolName, running);
+/** Keep the original text for history. OMP's code and Markdown renderers need unnumbered lines. */
+function readDetails(text: string) {
+	const header = /^(?:Showing lines (\d+)-(\d+) of (\d+)|Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes 0-(\d+) of (\d+) [^\n]*)\r?\n/.exec(text);
+	if (!header) return undefined;
+	const startLine = Number(header[1] ?? header[4]);
+	const endLine = Number(header[2] ?? header[5]);
+	const lines = text.slice(header[0].length).split(/\r?\n/);
+	if (lines.at(-1) === "") lines.pop();
+	const last = startLine + lines.length - 1;
+	const partial = header[4] !== undefined;
+	if (!lines.length || last > endLine || (!partial && last !== endLine)) return undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		const prefix = `${startLine + i}:`;
+		if (!line.startsWith(prefix)) return undefined;
+		lines[i] = line.slice(prefix.length + (line[prefix.length] === " " ? 1 : 0));
+	}
+	const displayContent = { text: lines.join("\n"), startLine };
+	if (!partial) return { kind: "file", displayContent };
+	const truncation = {
+		direction: "head", truncatedBy: "bytes", totalLines: Number(header[6]), totalBytes: Number(header[8]),
+		outputLines: lines.length, outputBytes: Number(header[7]), shownRange: { start: startLine, end: last },
+	};
+	return { kind: "file", displayContent, meta: { truncation } };
+}
+
+export function toOmpToolResult(event: ToolEvent, toolName: string): ToolResultMessage {
+	if (event.name && MANAGEMENT_TOOLS[event.name] && toolName !== "task") return managementResult(event, toolName);
 	if (toolName === "web_search") return searchResult(event);
 	if (toolName === "task" || toolName === "eval" || event.name === "send_message" || event.name === "define_subagent") return textResult(event, toolName);
 	if (toolName === "edit" || toolName === "write") return fileResult(event, toolName);
 	if (toolName === "todo") return stepsResult(event);
-	const exitCode = exitCodeOf(event.rawOutput);
-	// A command's own output reads like OMP's bash card; agy's text wraps it in "Command exited…".
-	const commandOutput =
-		toolName === "bash" && isRecord(event.rawOutput) && typeof event.rawOutput.output === "string" ? commandOutputText(event.rawOutput.output) : undefined;
+	const raw = event.rawOutput;
+	const shell = toolName === "bash" ? commandOutput(isRecord(raw) && typeof raw.output === "string" ? raw.output : event.output ?? "") : undefined;
+	const exitCode = exitCodeOf(raw) ?? shell?.exitCode;
+	const failed = event.status === "failed" || (exitCode !== undefined && exitCode !== 0);
+	const output = shell?.output ?? event.output;
 	const parts: string[] = [];
-	if (commandOutput !== undefined) {
-		if (commandOutput.trim()) parts.push(commandOutput.trimEnd());
-	} else if (event.output?.trim()) {
-		parts.push(event.output.trimEnd());
-	}
+	if (output?.trim()) parts.push(output.trimEnd());
 	for (const diff of event.diffs ?? []) parts.push(`Edited ${diff.path}`);
+	const details = toolName === "read" && !failed && output
+		? readDetails(output)
+		: exitCode !== undefined || shell?.wallTimeMs !== undefined
+			? { ...(exitCode !== undefined ? { exitCode } : {}), ...(shell?.wallTimeMs !== undefined ? { wallTimeMs: shell.wallTimeMs, wallTimeNoticeEmitted: false } : {}) }
+			: undefined;
 	return {
 		role: "toolResult",
 		toolCallId: event.id,
 		toolName,
 		content: [{ type: "text", text: parts.join("\n") || (event.status === "failed" ? "Failed" : "(no output)") }],
-		isError: event.status === "failed" || (exitCode !== undefined && exitCode !== 0),
+		isError: failed,
 		timestamp: Date.now(),
-		...(exitCode === undefined ? {} : { details: { exitCode } }),
+		...(details ? { details } : {}),
 	};
 }
 

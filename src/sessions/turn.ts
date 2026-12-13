@@ -97,6 +97,8 @@ interface ToolState {
 	started: boolean;
 	ended: boolean;
 	paths: Set<string>;
+	/** A previous reply's card still owns this result, even while the turn is between sinks. */
+	onEnd?: (event: ToolEvent | undefined, cancelled: boolean) => void;
 }
 
 /** agy ≥1.5.14 ends a turn whose own retries failed with one `⚠ <error>` line. */
@@ -175,6 +177,12 @@ export class ActiveTurn {
 	/** Where the turn's output goes from now on (the OMP message it continues in, or a buffer between messages). */
 	setSink(sink: TurnSink): void {
 		this.#sink = sink;
+	}
+
+	/** Divert a still-running call's one terminal event to its original card. */
+	routeToolEnd(id: string, onEnd: NonNullable<ToolState["onEnd"]>): void {
+		const tool = this.#tools.get(id);
+		if (tool && !tool.ended) tool.onEnd = onEnd;
 	}
 
 	observe(listener: (activity: TurnActivity) => void): () => void {
@@ -291,6 +299,11 @@ export class ActiveTurn {
 		clearTimeout(this.#graceTimer);
 		this.#unsubscribeExit?.();
 		this.#permissionAbort.abort();
+		for (const tool of this.#tools.values()) {
+			if (!tool.onEnd) continue;
+			tool.onEnd(undefined, result.outcome === "cancelled");
+			delete tool.onEnd;
+		}
 		this.#sink.status(undefined);
 		done.resolve({ ...result, sawTools: this.#sawTools });
 	}
@@ -408,15 +421,20 @@ export class ActiveTurn {
 				if (content.type === "content" && content.content.type === "text") texts.push(content.content.text);
 				else if (content.type === "diff") diffs.push({ path: content.path, oldText: content.oldText ?? undefined, newText: content.newText });
 			}
-			this.#sink.tool({
+			const output = texts.join("\n");
+			const event: ToolEvent = {
 				...base,
 				phase: "end",
 				status: state.status,
-				output: texts.join("\n"),
+				output,
 				...(diffs.length ? { diffs } : {}),
 				...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
-			});
-			this.#emit({ kind: "tool-end", id: update.toolCallId, title: state.title, status: state.status, output: texts.join("\n") });
+			};
+			if (state.onEnd) {
+				state.onEnd(event, false);
+				delete state.onEnd;
+			} else this.#sink.tool(event);
+			this.#emit({ kind: "tool-end", id: update.toolCallId, title: state.title, status: state.status, output });
 		}
 	}
 

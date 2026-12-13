@@ -163,7 +163,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		applyProviderIcon(ctx, state.stateDir);
 		try {
 			if (todoState(ctx.sessionManager.getBranch()).restorable) {
-				ctx.ui.notify("An Antigravity plan replaced this session's todo list (fixed in this version). Run /antigravity todos to restore the full list.", "warning");
+				ctx.ui.notify("Run /antigravity todos to restore the original OMP list without Antigravity's short plan.", "warning");
 			}
 		} catch {
 			// The notice is a convenience; the command works without it.

@@ -6,8 +6,8 @@ import { AgyError } from "../../src/acp/errors.ts";
 import { Flag } from "@oh-my-pi/pi-ai/error";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { answerPrompt, askUser } from "../../src/omp/ask.ts";
-import { buildHandoff, extractInput, historyBefore, unseenMessages } from "../../src/omp/input.ts";
-import { askResult, commandOutputText, editPreview } from "../../src/omp/tools.ts";
+import { buildHandoff, composerPrompt, extractInput, historyBefore, unseenMessages } from "../../src/omp/input.ts";
+import { askResult, editPreview, toOmpToolResult } from "../../src/omp/tools.ts";
 import { liveBridge } from "../../src/omp/live-settle.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,6 +42,37 @@ function assistant(text: string, providerPayload?: AgyPayload, provider = "agy")
 const ctx = (messages: Message[]): Context => ({ messages });
 
 const texts = (messages: Message[]) => messages.map(m => (m.role === "toolResult" ? `result:${m.toolName}` : typeof m.content === "string" ? m.content : m.content.map(p => (p.type === "text" ? p.text : p.type)).join("")));
+
+describe("composer predictions", () => {
+	const side = { sessionId: "parent:side:123", parentSessionId: "parent", minimizeEffort: true };
+	const request: Message = { role: "user", attribution: "agent", content: [{ type: "text", text: "<composer-prediction>\nPredict or return NO_PREDICTION\n</composer-prediction>" }], timestamp: 5 };
+
+	test("only the isolated composer envelope qualifies, never /btw, titles or a user's own message", () => {
+		const answer = assistant("Ready.");
+		expect(composerPrompt([answer, request], { ...side, sessionId: "parent" })).toBeUndefined();
+		expect(composerPrompt([answer, request], { ...side, parentSessionId: "other" })).toBeUndefined();
+		expect(composerPrompt([answer, request], { ...side, sessionId: "parent:side:conversation:topic" })).toBeUndefined();
+		expect(composerPrompt([answer, { ...request, content: "<title-request>Title</title-request>" }], side)).toBeUndefined();
+		expect(composerPrompt([answer, { ...request, attribution: "user" }], side)).toBeUndefined();
+	});
+
+	test("quotes visible dialogue without thoughts, commands, tool output, secrets or agent messages", () => {
+		const reply = assistant("Ready.") as AssistantMessage;
+		reply.content.unshift({ type: "thinking", thinking: "hidden thought" }, { type: "toolCall", name: "bash", id: "b", arguments: { command: "hidden command" } });
+		const prompt = composerPrompt([
+			user("Review sk-abcdefghijklmnopqrstu"),
+			reply,
+			{ role: "toolResult", toolName: "bash", toolCallId: "b", isError: false, content: [{ type: "text", text: "hidden result" }], timestamp: 3 },
+			{ role: "developer", content: "hidden instructions", timestamp: 4 },
+			{ ...request, content: "hidden relay" },
+			request,
+		], side);
+		expect(prompt).toContain("Review <redacted:secret>");
+		expect(prompt).toContain("Ready.");
+		expect(prompt).not.toContain("hidden");
+		expect(prompt).not.toContain("abcdefghijklmnopqrstu");
+	});
+});
 
 describe("extractInput", () => {
 	test("sends the trailing input without OMP's date/cwd reminder; OMP follow-ups are forwarded", () => {
@@ -392,13 +423,13 @@ describe("MessageWriter", () => {
 			"task",
 			{ tasks: [{ name: "fix-1", agent: "swarm", task: "Fix tests\n\nunit" }, { name: "fix-2", agent: "swarm", task: "Fix tests\n\ne2e" }] },
 		]);
-		expect(call("swarm", { action: "status" })).toEqual(["read", { path: "proc://" }]);
+		expect(call("swarm", { action: "status" })).toEqual(["swarm", { action: "status" }]);
 		expect(call("swarm", { action: "kill", name: "fix-1" })).toEqual(["write", { path: "proc://fix-1/kill", content: "" }]);
 		expect(call("manage_subagents", { Action: "kill", ConversationIds: ["c1"] })).toEqual(["write", { path: "proc://c1/kill", content: "" }]);
-		expect(call("manage_subagents", { Action: "list" })).toEqual(["read", { path: "proc://" }]);
-		expect(call("manage_task", { Action: "kill", TaskId: "conv/task-2" })).toEqual(["write", { path: "proc://task-2/kill", content: "" }]);
-		expect(call("manage_task", { Action: "send_input", TaskId: "conv/task-2", Input: "y" })).toEqual(["write", { path: "proc://task-2", content: "y" }]);
-		expect(call("manage_task", { Action: "list" })).toEqual(["read", { path: "proc://" }]);
+		expect(call("manage_subagents", { Action: "list" })).toEqual(["manage_subagents", { Action: "list" }]);
+		expect(call("manage_task", { Action: "kill", TaskId: "conv/task-2" })).toEqual(["manage_task", { Action: "kill", TaskId: "task-2" }]);
+		expect(call("manage_task", { Action: "send_input", TaskId: "conv/task-2", Input: "y" })).toEqual(["manage_task", { Action: "send_input", TaskId: "task-2", Input: "y" }]);
+		expect(call("manage_task", { Action: "list" })).toEqual(["manage_task", { Action: "list" }]);
 		expect(call("schedule", { Prompt: "check CI", CronExpression: "*/5 * * * *" })).toEqual(["task", { name: "schedule", agent: "timer", task: "cron */5 * * * *: check CI" }]);
 		expect(call("send_message", { Recipient: "conv-1", Message: "hi" })).toEqual(["write", { path: "agent://conv-1", content: "hi" }]);
 		expect(call("define_subagent", { Name: "rev", Description: "Reviews", SystemPrompt: "Be strict." })).toEqual([
@@ -436,10 +467,30 @@ describe("MessageWriter", () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	test("a command's output is shown without Antigravity's exit-code wrapper", () => {
-		expect(commandOutputText("Duration: 8s\nCommand exited with code 0.\n\nCommand output:\nbg-finished\r\n")).toBe("bg-finished\n");
-		expect(commandOutputText("Command exited with code 0.\n\nNo output from the command.")).toBe("");
-		expect(commandOutputText("plain\n")).toBe("plain\n");
+	test("bash preserves literal markers, exit status and duration but not overwritten progress", () => {
+		const event: ToolEvent = { id: "b", title: "build", phase: "end", status: "completed", paths: [] };
+		const result = (output: string) => toOmpToolResult({ ...event, output }, "bash");
+		expect(result("Duration: 8s\nCommand exited with code 0.\n\nCommand output:\nbg-finished\r\n")).toMatchObject({
+			content: [{ text: "bg-finished" }], details: { wallTimeMs: 8000, exitCode: 0 },
+		});
+		expect(result("Command exited with code 0.\n\nNo output from the command.").content).toEqual([{ type: "text", text: "(no output)" }]);
+		expect(result("plain\nCommand output:\nvalue").content).toEqual([{ type: "text", text: "plain\nCommand output:\nvalue" }]);
+		expect(result("Duration: 250ms\nCommand exited with code 2.\n\nCommand output:\n10%\r90%\r100%\r\nerror")).toMatchObject({
+			isError: true, content: [{ text: "100%\nerror" }], details: { exitCode: 2, wallTimeMs: 250 },
+		});
+	});
+
+	test("reads number source once, preserve indentation and mark partial ranges", () => {
+		const read = (output: string) => toOmpToolResult({ id: "r", phase: "end", title: "read", paths: [], status: "completed", output }, "read");
+		expect(read("Showing lines 5-7 of 20\n5:   code\n6: 6: literal\n7:").details).toEqual({
+			kind: "file", displayContent: { startLine: 5, text: "  code\n6: literal\n" },
+		});
+		expect(read("Partial read (lines 5-7 of 20). Showing bytes 0-4 of 45 in this line range, truncated.\n5: abcd")).toMatchObject({
+			details: { displayContent: { startLine: 5, text: "abcd" }, meta: { truncation: { outputBytes: 4, totalBytes: 45, shownRange: { start: 5, end: 5 } } } },
+		});
+		const malformed = "Showing lines 8-9 of 10\n8: a\n10: b";
+		expect(read(malformed)).toEqual(expect.objectContaining({ content: [{ type: "text", text: malformed }] }));
+		expect(read(malformed).details).toBeUndefined();
 	});
 
 	test("an edit whose target is not in the file previews the replacement on its own", () => {
@@ -470,20 +521,23 @@ describe("MessageWriter", () => {
 		});
 	});
 
-	test("a background-task check is a proc read of the command still running", () => {
+	test("an ACP status check is not evidence of a task's command or completion", () => {
 		const { w, results } = writer();
-		w.tool({ id: "b", phase: "start", title: "sleep 8", kind: "execute", name: "run_command", status: "in_progress", rawInput: { CommandLine: "sleep 8; echo hi" }, paths: [] });
+		w.tool({ id: "b", phase: "start", title: "sleep 8", kind: "execute", name: "run_command", status: "in_progress", rawInput: { CommandLine: "sleep 8; echo hi", Cwd: "/p", toolSummary: "Wait for build" }, paths: [] });
 		const task: ToolEvent = { id: "t", phase: "start", title: "Run manage_task", kind: "other", name: "manage_task", status: "in_progress", rawInput: { Action: "status", TaskId: "conv/task-2" }, paths: [] };
 		w.tool(task);
 		w.tool({ ...task, phase: "end", status: "completed" });
 		w.tool({ id: "b", phase: "end", title: "sleep 8", kind: "execute", status: "completed", rawOutput: { output: "hi\n", exit_code: 0 }, paths: [] });
 		w.finish(undefined);
 		expect(w.output.content.flatMap(b => (b.type === "toolCall" ? [[b.name, b.arguments]] : []))).toEqual([
-			["bash", { command: "sleep 8; echo hi" }],
-			["read", { path: "proc://task-2" }],
+			["bash", { command: "sleep 8; echo hi", cwd: "/p", i: "Wait for build" }],
+			["manage_task", { Action: "status", TaskId: "task-2" }],
 		]);
-		expect(results.map(r => r.toolName)).toEqual(["read", "bash"]);
-		expect(results[0]?.details).toEqual({ proc: { job: { id: "task-2", type: "bash", status: "running", label: "sleep 8; echo hi", durationMs: expect.any(Number) } } });
+		expect(results.map(r => r.toolName)).toEqual(["manage_task", "bash"]);
+		expect(results[0]?.details).toBeUndefined();
+		expect(results[0]?.content).toEqual([]);
+		expect(toOmpToolResult({ ...task, phase: "end", status: "completed", output: "still active" }, "manage_task").content).toMatchObject([{ text: "still active" }]);
+		expect(toOmpToolResult({ ...task, phase: "end", status: "failed", output: "unknown task" }, "manage_task")).toMatchObject({ isError: true, content: [{ text: "unknown task" }] });
 	});
 
 	test("results settle their cards live through the host's provider-execution bridge; the plan becomes OMP's todo list", async () => {
@@ -511,7 +565,8 @@ describe("MessageWriter", () => {
 		// A plan Antigravity's own validation rejected only ends its card.
 		const rejected = { ...plan, id: "r", rawInput: { steps: Array.from({ length: 13 }, (_, i) => ({ title: `Step ${i}`, status: "pending" })) } };
 		w.tool({ ...rejected, phase: "start", status: "in_progress" });
-		w.tool({ ...rejected, phase: "end", status: "failed" });
+		w.tool({ ...rejected, phase: "end", status: "failed", output: "Too many steps" });
+		expect(results.at(-1)).toMatchObject({ isError: true, content: [{ text: "Too many steps" }] });
 		await Bun.sleep(0);
 		expect(settled).toEqual(["b", "r"]);
 		expect(synced).toEqual([[{ todos: [{ content: "Build", status: "in_progress" }, { content: "Ship", status: "pending" }], merged: false }, "p"]]);

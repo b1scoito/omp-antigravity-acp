@@ -10,16 +10,18 @@ import type { Api, AssistantMessageEventStream, Context, Model, OAuthLoginCallba
 import type { ExtensionContext, ProviderConfig, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { AgyError, asAgyError } from "../acp/errors.ts";
 import type { AgyConfig } from "../config/schema.ts";
-import type { Roster } from "../models/roster.ts";
+import { type Roster, rosterModel } from "../models/roster.ts";
+import { resolveAgyBinary } from "../runtime/binary.ts";
+import { runPrediction } from "../runtime/prediction.ts";
 import type { RosterStore } from "../models/store.ts";
 import type { ContentBlock } from "../acp/types.ts";
 import { TurnBuffer } from "../sessions/buffer.ts";
 import type { AgyPayload, LiveSession, SessionManager, TurnOutcome, TurnRun } from "../sessions/manager.ts";
 import { answerPrompt, askUser } from "./ask.ts";
 import { BackgroundWait } from "./background.ts";
-import { buildHandoff, extractInput, historyBefore, isJobNotice, unseenMessages, userBlocks } from "./input.ts";
-import { liveBridge } from "./live-settle.ts";
-import { mergePlan, todoState } from "./todos.ts";
+import { buildHandoff, composerPrompt, extractInput, historyBefore, isJobNotice, unseenMessages, userBlocks } from "./input.ts";
+import { type CommandFrame, liveBridge } from "./live-settle.ts";
+import { todoHandoff, todoState } from "./todos.ts";
 import { askResult } from "./tools.ts";
 import { createPermissionAsker } from "./permissions.ts";
 import { MessageWriter } from "./writer.ts";
@@ -109,8 +111,6 @@ interface Detached {
  */
 /** Per runtime pool: the provider is re-registered whenever the roster changes. */
 const DETACHED = new WeakMap<SessionManager, Map<string, Detached>>();
-/** Antigravity's newest plan per OMP session, before its results reach the transcript. */
-const PLANS = new WeakMap<SessionManager, Map<string, string[]>>();
 /** Streaming replies that can take steering now, per OMP session. */
 const STEERABLE = new WeakMap<SessionManager, Map<string, (blocks: ContentBlock[]) => boolean>>();
 
@@ -139,12 +139,12 @@ function steeringKey(block: ContentBlock): string | undefined {
 export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConfig["streamSimple"]> {
 	const detached = registry(DETACHED, deps.manager);
 	const steerable = registry(STEERABLE, deps.manager);
-	const plans = registry(PLANS, deps.manager);
 	return (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 		const stream = deps.createStream();
 		const sessionId = options?.sessionId;
-		const ctx = deps.contextFor(sessionId);
-		const cwd = options?.cwd ?? ctx?.cwd ?? process.cwd();
+		const side = !sessionId || sessionId.includes(":");
+		const ctx = side ? undefined : deps.contextFor(sessionId);
+		const cwd = options?.cwd ?? ctx?.cwd ?? (options?.parentSessionId ? deps.contextFor(options.parentSessionId)?.cwd : undefined) ?? process.cwd();
 		let config: AgyConfig | undefined;
 		let configError: unknown;
 		try {
@@ -152,17 +152,13 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 		} catch (error) {
 			configError = error;
 		}
+		const cards = side ? undefined : liveBridge(options, () => branchOf(ctx));
+		let frames: CommandFrame | undefined;
 		const writer = new MessageWriter(model, stream, {
 			toolRendering: config?.toolRendering ?? "native",
 			executedMarker: deps.executedMarker,
 			onToolResult: options?.cursorOnToolResult,
-			live: liveBridge(options, plan => {
-				// The plan updates the session's list (todos.ts); it never replaces it.
-				const state = todoState(branchOf(ctx));
-				const previous = (sessionId && plans.get(sessionId)) || state.previousPlan;
-				if (sessionId) plans.set(sessionId, plan.map(task => task.content));
-				return mergePlan(state.latest, plan, previous).flatMap(phase => phase.tasks);
-			}),
+			live: cards,
 			onStatus: text => ctx?.ui.setWorkingMessage(text),
 		});
 
@@ -240,7 +236,7 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				run.turn.setSink(buffer);
 				run.turn.bindSignal(undefined);
 				let wait = held;
-				if (!steer && ctx?.startAsyncJob) {
+				if (ctx?.startAsyncJob && (!steer || (frames && writer.hasPendingCommands))) {
 					if (!wait) {
 						const created = new BackgroundWait(ctx, () => void run.turn.cancel(new AgyError("cancelled", "An Antigravity background job was cancelled in OMP")));
 						const unobserve = run.turn.observe(activity => created.activity(activity));
@@ -254,7 +250,8 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 						});
 						wait = created;
 					}
-					wait.detach(run.turn.runningTools);
+					if (!steer) wait.detach(run.turn.runningTools);
+					if (frames) writer.parkCommands(run.turn, wait, frames);
 				}
 				detached.set(session.ompSessionId, { session, run, buffer, wait, steered: new Set((steer ?? []).flatMap(block => steeringKey(block) ?? [])) });
 				writer.addUsage(undefined, session.usage);
@@ -271,14 +268,29 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 			let payload: AgyPayload | undefined;
 			try {
 				if (!config) throw asAgyError(configError, "protocol");
-				if (!sessionId || sessionId.includes(":")) {
-					// Side requests (handoffs, summaries) would inject OMP harness prompts into the Antigravity conversation.
-					throw new AgyError(
-						"protocol",
-						"Antigravity runs as an agent with its own conversation; OMP side requests without the main session id (summaries, handoffs) are not supported for agy models.",
-					);
+				if (!sessionId || side) {
+					const prompt = options && composerPrompt(context.messages, options);
+					if (!prompt) throw new AgyError("protocol", "Only OMP composer predictions are supported as Antigravity side requests.");
+					const roster = deps.roster.roster;
+					const selected = rosterModel(roster, model.id);
+					if (!roster?.agentVersion || !Bun.semver.satisfies(roster.agentVersion, ">=1.5.29") || !selected?.offered || selected.selectable !== "verified") {
+						throw new AgyError("model-selection", "Composer predictions require agy 1.5.29+ and a verified model. Run /antigravity refresh.");
+					}
+					// Use only a variant agy itself mapped to this model. Never substitute another provider.
+					const variant = selected.variants.find(v => v.level === "low") ?? selected.variants.find(v => v.level === options?.reasoning);
+					const prediction = await runPrediction({
+						command: [resolveAgyBinary(config.agyPath).realPath], config, model: variant?.id ?? model.id, prompt,
+						signal: options?.signal,
+						isMainSession: id => deps.manager.sessions.some(session => session.agySessionId === id),
+					});
+					options?.signal?.throwIfAborted();
+					writer.addUsage(prediction.usage, undefined);
+					writer.text(prediction.text, undefined);
+					writer.finish(undefined);
+					return;
 				}
 				const input = extractInput(context, deps.imagesSupported());
+				if (ctx?.startAsyncJob && config.toolRendering === "native") frames = await cards?.commandFrames();
 				// OMP's wake-up after Antigravity work it showed as jobs: Antigravity already has those results.
 				let fresh = input.blocks.filter(block => !isJobNotice(block));
 				const asker = createPermissionAsker(() => deps.contextFor(sessionId), cwd);
@@ -340,7 +352,10 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 									// An imported transcript is that conversation's own history.
 									...unseenMessages(messages, imported ? input.start : input.since, input.start),
 								];
-					const built = buildHandoff(history);
+					const command = fresh[0]?.type === "text" && fresh[0].text.trimStart().startsWith("/");
+					const todos = !command && ctx && config.toolRendering === "native" ? todoState(branchOf(ctx)) : undefined;
+					const open = todos && todoHandoff(todos.restorable ?? todos.latest);
+					const built = buildHandoff(history, open !== session.lastTodoHandoff ? open : undefined);
 					const handoff = built && built.type === "text" && built.text !== session.lastHandoff ? built : undefined;
 					const prompt = handoff ? [handoff, ...fresh] : fresh;
 					await deps.manager.select(session, { modelId: model.id, ...(level ? { level } : {}) });
@@ -348,6 +363,7 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					session.historyComplete = true;
 					try {
 						run = await deps.manager.startTurn(session, prompt, input.key, writer, asker, options?.signal, config);
+						if (todos) session.lastTodoHandoff = open;
 					} catch (error) {
 						session.historyComplete = !priorHistory;
 						throw error;

@@ -79,8 +79,10 @@ export class BackgroundWait {
 		for (const key of [...this.#jobs.keys()]) this.#end(key, key === first ? note : undefined);
 	}
 
-	get jobIds(): string[] {
-		return [...this.#jobs.values()].map(job => job.id);
+	/** During steering the next reply is already queued; track the command without a second wake. */
+	trackCommand(id: string, title: string): string | undefined {
+		this.#track(id, title);
+		return this.#jobs.get(id)?.id;
 	}
 
 	#track(key: string, title: string): void {

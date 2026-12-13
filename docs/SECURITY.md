@@ -11,13 +11,24 @@
   tokens, API keys or keychain items, and never passes `--app-data-dir`, `--gemini-dir`, endpoint,
   user-agent or login flags (they are rejected in `agyArgs`). It does not call Google APIs itself;
   the only network traffic is what `agy` does (`agy acp`, and `agy --version` / `agy models` for startup
-  discovery, `/antigravity refresh` and the doctor). `/login` runs the official `agy login` /
+  discovery, `/antigravity refresh` and the doctor, plus optional headless predictions). `/login` runs the official `agy login` /
   `agy login --status`; the authorization code you paste goes to `agy`'s stdin only, and OMP stores
   a fixed marker string, never a credential. No telemetry.
 * **Unmodified harness.** No system-prompt override or append, no custom agent, no MCP tool
   injection, no prompt rewriting beyond dropping OMP's date/cwd `<system-reminder>` and handing over OMP history
-  the conversation has not seen (a `<conversation_history>` block, marked as context). Antigravity
+  the conversation has not seen (a `<conversation_history>` block, marked as context). With native
+  tool cards, changed open todos are part of this history: phase names, titles, progress and stable
+  task references, not completed tasks or notes. Antigravity
   runs its own agent loop; OMP does not use it as an inference backend.
+* **Composer predictions.** When enabled in OMP, its prediction request runs in a fresh temporary
+  workspace via the official CLI's headless stream mode. It receives up to eight recent user and
+  assistant text messages (at most 2,000 characters each) and the prediction prompt over stdin, not
+  OMP's system prompt, tool outputs, reasoning or images. The CLI runs with strict permissions,
+  wildcard deny rules, slash expansion off and a workspace `PreToolUse` hook denying all tools.
+  The extension does not forward MCP servers or attach to existing conversations. The CLI saves
+  a separate conversation; the extension removes only the exact new ID reported at startup with
+  `agy conversations clean --yes`. A process crash or cleanup failure may leave a saved prediction.
+  Turn off `composer.predictions` to skip these requests.
 * **Subprocess hygiene.** `Bun.spawn` with an argument vector (no shell). Environment: OMP's minus
   `PI_*`, `OMP_*` and `envDeny`. stdout carries only protocol frames; stderr is kept in a bounded ring
   buffer. Frames above `maxFrameBytes` close the connection. Runtimes exit on stdin EOF, are stopped

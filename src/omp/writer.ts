@@ -12,9 +12,11 @@ import type { AgyError } from "../acp/errors.ts";
 import type { PromptUsage } from "../acp/types.ts";
 import type { ToolRendering } from "../config/schema.ts";
 import type { AgyPayload } from "../sessions/manager.ts";
-import type { ToolEvent, TurnSink } from "../sessions/turn.ts";
-import type { LiveBridge } from "./live-settle.ts";
-import { type AskQuestion, askQuestionsOf, continuingToolResult, type RunningCommand, stepsOf, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
+import type { ActiveTurn, ToolEvent, TurnSink } from "../sessions/turn.ts";
+import type { BackgroundWait } from "./background.ts";
+import type { CommandFrame, LiveBridge } from "./live-settle.ts";
+import { type AskQuestion, askQuestionsOf, continuingToolResult, stepsOf, toOmpToolCall, toOmpToolResult, unfinishedToolResult } from "./tools.ts";
+import { isRecord } from "../util/guards.ts";
 
 /** The part of AssistantMessageEventStream this writer uses (keeps tests free of the host bundle). */
 export interface EventSink {
@@ -49,12 +51,10 @@ export class MessageWriter implements TurnSink {
 	readonly #stream: EventSink;
 	readonly #options: WriterOptions;
 	#open: { kind: "text" | "thinking"; index: number; messageId: string | undefined } | undefined;
-	/** Shown tool calls still waiting for their result: id → OMP tool name. */
-	readonly #pendingTools = new Map<string, string>();
+	/** Shown tool calls still waiting for their result. */
+	readonly #pendingTools = new Map<string, ToolCall>();
 	/** Every call shown in this message; each is shown and answered once. */
 	readonly #shownTools = new Set<string>();
-	/** Shown `bash` calls still running, by call id. */
-	readonly #commands = new Map<string, RunningCommand>();
 	/** Open Antigravity questions (`ask` calls) by call id. */
 	readonly #asks = new Map<string, AskQuestion[]>();
 	/**
@@ -155,15 +155,19 @@ export class MessageWriter implements TurnSink {
 			this.#close();
 			const mapped = toOmpToolCall(event);
 			const call: ToolCall = { type: "toolCall", id: event.id, name: mapped.name, arguments: mapped.arguments };
+			const summary = isRecord(event.rawInput) ? event.rawInput.toolSummary : undefined;
+			if (typeof summary === "string" && summary.trim()) {
+				call.intent = summary;
+				call.arguments = { i: summary, ...mapped.arguments };
+			}
 			(call as ToolCall & Record<symbol, true>)[executedMarker] = true;
 			this.output.content.push(call);
 			const contentIndex = this.output.content.length - 1;
-			this.#pendingTools.set(event.id, mapped.name);
-			if (mapped.name === "bash" && typeof mapped.arguments.command === "string") this.#commands.set(event.id, { command: mapped.arguments.command, startedAt: Date.now() });
+			this.#pendingTools.set(event.id, call);
 			const questions = askQuestionsOf(event);
 			if (questions) this.#asks.set(event.id, questions);
 			this.#stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
-			this.#stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(mapped.arguments), partial: this.output });
+			this.#stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(call.arguments), partial: this.output });
 			this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
 			this.#markOutput();
 			return;
@@ -176,18 +180,15 @@ export class MessageWriter implements TurnSink {
 			this.tool({ ...event, id });
 			return;
 		}
-		const toolName = this.#pendingTools.get(event.id);
+		const toolName = this.#pendingTools.get(event.id)?.name;
 		if (toolName === undefined) return;
 		this.#pendingTools.delete(event.id);
 		this.#asks.delete(event.id);
-		this.#commands.delete(event.id);
-		// A task check reports on the newest command still running (Antigravity's background tasks).
-		const result = toOmpToolResult(event, toolName, [...this.#commands.values()]);
+		const result = toOmpToolResult(event, toolName);
 		const steps = stepsOf(event);
 		// A plan Antigravity rejected (e.g. over its 12-step limit) never touches the session's list.
 		if (steps && this.#options.live && event.status === "completed") {
-			this.#options.onToolResult?.(result);
-			this.#options.live.todos(steps, result);
+			onToolResult(this.#options.live.todos(steps, result));
 			return;
 		}
 		this.#deliver(result);
@@ -259,6 +260,36 @@ export class MessageWriter implements TurnSink {
 		} else if (block?.type === "thinking") this.#stream.push({ type: "thinking_end", contentIndex: open.index, content: block.thinking, partial: this.output });
 	}
 
+	get hasPendingCommands(): boolean {
+		for (const call of this.#pendingTools.values()) if (call.name === "bash") return true;
+		return false;
+	}
+
+	/** The first reply owns the call. OMP journals the final frame as job_result, not a new bash call. */
+	parkCommands(turn: ActiveTurn, jobs: BackgroundWait, send: CommandFrame): void {
+		for (const [id, call] of this.#pendingTools) {
+			if (call.name !== "bash") continue;
+			const jobId = jobs.trackCommand(id, call.intent ?? String(call.arguments.command));
+			if (!jobId) continue;
+			const job = { jobId, type: "bash" };
+			const start: ToolResultMessage = {
+				role: "toolResult", toolCallId: id, toolName: "bash", isError: false, timestamp: Date.now(),
+				content: [{ type: "text", text: `Background job ${jobId}` }],
+				details: { async: { ...job, state: "running" } },
+			};
+			this.#pendingTools.delete(id);
+			this.#options.onToolResult?.(start);
+			send(start, call.arguments, true);
+			turn.routeToolEnd(id, (event, cancelled) => {
+				const result = event ? toOmpToolResult(event, "bash") : unfinishedToolResult(id, "bash");
+				const details = isRecord(result.details) ? result.details : {};
+				const state = cancelled || details.exitCode === -1 ? "cancelled" : result.isError ? "failed" : "completed";
+				result.details = { ...details, async: { ...job, state } };
+				send(result, call.arguments, false);
+			});
+		}
+	}
+
 	/**
 	 * Every shown call gets exactly one result, or OMP drops the pair when it rebuilds the session.
 	 * `continues`: the turn goes on in the next reply, so calls still running say so instead of failing.
@@ -266,8 +297,7 @@ export class MessageWriter implements TurnSink {
 	#settleTools(continues?: string): void {
 		this.#releaseHeldText();
 		this.#close();
-		for (const [id, toolName] of this.#pendingTools) this.#deliver(continues ? continuingToolResult(id, toolName, continues) : unfinishedToolResult(id, toolName));
-		this.#commands.clear();
+		for (const [id, call] of this.#pendingTools) this.#deliver(continues ? continuingToolResult(id, call.name, continues) : unfinishedToolResult(id, call.name));
 		this.#pendingTools.clear();
 		this.#asks.clear();
 	}

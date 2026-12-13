@@ -73,6 +73,9 @@ one Antigravity turn.
   `default` shows in the footer.
 - `/compact` runs Antigravity's own `/compact`.
 - `/usage` shows your Antigravity quotas (five-hour and weekly, per model group, from `agy usage`).
+- OMP's `composer.predictions` offers suggested next messages in the empty composer. Tab or Right
+  inserts one without sending it. With agy 1.5.29+, this uses an extra headless request on the same
+  model (low effort when available). Disable it in OMP settings to avoid the extra usage.
 - The session is named after Antigravity's conversation title until you name it yourself.
 - Directories added with `/add-dir` or `--add-dir` are part of Antigravity's workspace in new
   conversations.
@@ -81,13 +84,13 @@ Antigravity's tool calls are shown with OMP's own tool cards:
 
 | Antigravity tool | Shown as |
 | --- | --- |
-| `run_command` | bash |
-| `read_file` | read, with the line range |
+| `run_command` | bash, with the working directory, intent, duration and exit code when reported |
+| `read_file` | read, with native line numbers and a warning for byte-truncated ranges |
 | `edit_file`, `write_file` in append mode | edit, with a diff |
 | `write_file` | write |
-| `update_steps` | todo: Antigravity's plan updates this session's todo list (steps matching a task set its status; its other steps go under `Tasks`) |
+| `update_steps` | todo: a first plan can start an empty list. With an existing OMP list, only a matching title or explicit task reference advances a task. Short goals never replace the list or add a separate phase. |
 | `ask_question` | OMP's ask dialog; the answer continues the reply |
-| `manage_task`, `manage_subagents`, `swarm` | read of `proc://` (status, list) or write to `proc://<id>/kill`, as OMP's agents manage background jobs (`swarm add` shows as task) |
+| `manage_task`, `manage_subagents`, `swarm` | Antigravity task actions show the action and task ID, not an OMP job link. Only output shared by Antigravity appears. `swarm add` shows as task. |
 | `invoke_subagent`, `schedule` | task |
 | `run_workflow` | eval (Python) |
 | `search_web` | web search |
@@ -115,7 +118,7 @@ These calls run inside Antigravity. OMP displays them and never runs them itself
 | `/antigravity doctor` | Write a diagnostics report to `~/.omp/agent/antigravity-acp/doctor.md`. |
 | `/antigravity restart` | Stop the Antigravity processes. They start again on the next message. |
 | `/antigravity logout` | Sign out of Antigravity (`agy logout`). `/login` signs in again. |
-| `/antigravity todos` | Restore a todo list that version 0.2.0 replaced with Antigravity's plan. |
+| `/antigravity todos` | Restore the original list after an older version replaced it or added an identifiable Antigravity plan under `Tasks`. Run while idle; reloads the session. |
 
 ### Sessions
 
@@ -129,7 +132,8 @@ These calls run inside Antigravity. OMP displays them and never runs them itself
   turn (Antigravity's own per-turn fork), so it continues from exactly what the branch shows.
 - A message you type while Antigravity works goes into the running turn at once (Antigravity's
   steering): the reply ends there once it shows something, your message follows it, and the next
-  reply continues the turn.
+  reply continues the turn. On OMP 19.5.1, running commands move to background jobs at this
+  boundary; their output or failure updates the original Bash card instead of repeating the command.
 - While Antigravity waits on its own background work (long commands, CI watchers, subagents), the
   reply stays open with the running calls in it, as when an OMP agent waits on its jobs. With
   `timeouts.backgroundAfterMs` set, the reply instead ends after that much silence and the work

@@ -39,7 +39,7 @@ const SUBCOMMANDS: Subcommand[] = [
 	{ name: "doctor", description: "Diagnostics report" },
 	{ name: "restart", description: "Stop Antigravity runtimes (they restart on next use)" },
 	{ name: "logout", description: "Sign out of Antigravity (agy logout)" },
-	{ name: "todos", description: "Restore the todo list Antigravity's plan replaced (0.2.0)" },
+	{ name: "todos", description: "Restore the original OMP list without Antigravity's extra plan" },
 ];
 
 const ESCALATING_MODES_CONFIRM = "This mode lets Antigravity approve actions itself (its own rules decide what still asks). Continue?";
@@ -159,17 +159,21 @@ async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionC
 	}
 }
 
-/**
- * Version 0.2.0 replaced the session's todo list with Antigravity's plan (at most 12 steps). The
- * list before that is still on the branch: put it back, with the plan's progress merged in.
- */
+/** Restore an earlier OMP list or remove a verified legacy plan phase. */
 async function restoreTodos(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
-	const { restorable } = todoState(ctx.sessionManager.getBranch());
+	if (!ctx.isIdle()) throw new AgyError("busy", "Wait for the current reply to finish, then run /antigravity todos again.");
+	const { restorable, confirmRemoval, source } = todoState(ctx.sessionManager.getBranch());
 	if (!restorable) {
-		ctx.ui.notify("The todo list was not replaced by an Antigravity plan; nothing to restore.", "info");
+		ctx.ui.notify("No Antigravity plan to remove from the session's todo list.", "info");
 		return;
 	}
-	if (!ctx.isIdle()) throw new AgyError("busy", "Wait for the current reply to finish, then run /antigravity todos again.");
+	if (confirmRemoval) {
+		const titles = confirmRemoval.map(task => `- ${task.content}`).join("\n");
+		if (!ctx.hasUI || !(await ctx.ui.confirm("Remove the extra Tasks phase?", `An earlier plan used this phase, but the latest updates couldn't be verified. Remove only these tasks?\n\n${titles}`))) return;
+		if (!ctx.isIdle() || todoState(ctx.sessionManager.getBranch()).source !== source) {
+			throw new AgyError("busy", "The todo list changed. Run /antigravity todos again.");
+		}
+	}
 	const count = restorable.reduce((sum, phase) => sum + phase.tasks.length, 0);
 	pi.appendEntry("user_todo_edit", { phases: restorable });
 	// OMP reads the todo list from the branch when it loads the session.

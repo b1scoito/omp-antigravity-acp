@@ -109,6 +109,7 @@ export class LiveSession {
 	attached = false;
 	/** Text of the last OMP-history handoff delivered to this conversation (never sent twice). */
 	lastHandoff: string | undefined;
+	lastTodoHandoff: string | undefined;
 	/** Whether the OMP branch history from before this conversation was handed over to it. */
 	historyComplete: boolean;
 	readonly #detach: () => void;
