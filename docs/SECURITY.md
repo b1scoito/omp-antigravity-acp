@@ -24,7 +24,10 @@
   active grants opens a loopback HTTP MCP server with a random per-session header. It checks the
   conversation and an outstanding ACP announcement before handing the call to OMP. OMP applies
   its own permissions and returns the tool result to Antigravity, including any data read by the
-  tool. These tools run in OMP, not Antigravity's sandbox. A `task` may use other models and their
+  tool. The server describes its tools during MCP initialization. On runtimes with embedded context,
+  normal requests include a separate `omp://session/tools` attachment preferring the available
+  OMP tools for new work. It contains no conversation data or command output.
+  These tools run in OMP, not Antigravity's sandbox. A `task` may use other models and their
   own tool grants; `bash`, `edit` and `write` can change files. Enable only the tools you need.
 * **Worker monitors.** With native cards, the extension checks the current Antigravity conversation's
   local child descriptors and the latest step of each newly observed child's transcript under

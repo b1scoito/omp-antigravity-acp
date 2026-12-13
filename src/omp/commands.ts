@@ -213,6 +213,7 @@ function statusText(state: ExtensionState, ompSessionId: string | undefined): st
 			`Conversation ${session.agySessionId.slice(0, 8)}${session.title ? ` "${session.title}"` : ""}: ${session.turn ? "running" : session.phase}`,
 			`${session.state.model ?? "?"}${session.state.level ? ` · ${session.state.level}` : ""} · mode ${session.state.mode ?? "?"}${session.usage ? ` · ${Math.round((session.usage.used / session.usage.size) * 100)}% context` : ""}`,
 		);
+		lines.push(session.native?.status ?? "OMP MCP: not connected");
 		if (session.workers?.count) lines.push("Antigravity workers (monitored, not controlled by OMP):", ...session.workers.summary());
 	}
 	if (state.lastError) lines.push(`Last error: ${state.lastError.message}`);

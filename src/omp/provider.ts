@@ -424,6 +424,12 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					const built = buildHandoff(history, open !== session.lastTodoHandoff ? open : undefined);
 					const handoff = built && built.type === "text" && built.text !== session.lastHandoff ? built : undefined;
 					const prompt = handoff ? [handoff, ...fresh] : fresh;
+					// Lazy MCP tools otherwise compete with the built-ins by name alone. Put
+					// current grants after history and before the unmodified user input.
+					if (!command && session.native && session.runtime.initialize.agentCapabilities?.promptCapabilities?.embeddedContext === true) {
+						const guide = session.native.context(tools, session.state.mode === "plan");
+						if (guide) prompt.splice(handoff ? 1 : 0, 0, guide);
+					}
 					if (shared && session.origin === "new" && session.turns === 0) {
 						prompt.unshift({ type: "text", text: `<task_context>\n${shared}\n</task_context>\n\n` });
 					}

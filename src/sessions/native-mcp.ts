@@ -6,7 +6,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Tool, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import type { McpServer } from "../acp/types.ts";
+import type { ContentBlock, McpServer } from "../acp/types.ts";
 import { isRecord } from "../util/guards.ts";
 
 export const SERVER_NAME = "omp_native";
@@ -22,10 +22,37 @@ export interface NativeRequest {
 	answer(result: Reply): void;
 }
 
-function description(tool: Tool): string {
-	// Models can know an older OMP schema. Name the current discriminator explicitly.
-	const usage = tool.name === "todo" ? ' Use {"op":"view"} to inspect or {"op":"init","items":["first","second"]} to initialize.' : "";
-	return `Native ${tool.name} in the current OMP session.${usage} ${tool.description}`;
+// OMP can move descriptions into its own system prompt. That prompt is not sent to
+// agy, so the MCP catalog must stand on its own even when every description is blank.
+const USAGE: Record<string, string> = {
+	task: "Delegate to OMP Agent Hub workers instead of internal subagents. Use {context, tasks:[{name,task,solutionSpace}]} for a batch; omit agent for the default worker.",
+	wait: "Wait for OMP jobs or workers and receive results, instead of sleeping or polling. No job IDs needed.",
+	todo: "Update the existing phased checklist instead of update_steps. Use op=view, start/done with exact task text, or append with items. Only init a new list.",
+	bash: "Run a shell command in OMP with {command}. Long commands and watchers stay visible as OMP jobs.",
+	read: "Read a file or path:line-range with {path}. Also inspect proc:// jobs and agent:// workers.",
+	write: "Write {path,content}. Message or revive an existing OMP worker via agent://Name.",
+	edit: "Apply an OMP edit to an existing file using the advertised patch format.",
+	grep: "Search file contents with {pattern,path}.",
+	glob: "Find files with a glob in {path}.",
+};
+
+function usage(tool: Tool): string {
+	const required = isRecord(tool.parameters) ? tool.parameters.required : undefined;
+	const intent = Array.isArray(required) && required.includes("i") ? " Include i (brief intent)." : "";
+	return `omp_${tool.name}: ${USAGE[tool.name]}${intent}`;
+}
+
+function guidance(tools: readonly Tool[]): string {
+	return [
+		`This editor is OMP. For new work prefer its MCP server ${SERVER_NAME} over equivalent built-ins so the user can see and control the work in OMP.`,
+		`Use call_mcp_tool with ServerName="${SERVER_NAME}", ToolName from this list and Arguments matching its schema.`,
+		...tools.map(usage),
+		"Keep existing jobs with their original runner. Antigravity task-* IDs are not OMP jobs. Never repeat a launch or retry a denied action with another tool.",
+	].join("\n");
+}
+
+function allowed(name: string, tools: readonly Tool[], plan: boolean): boolean {
+	return tools.some(tool => tool.name === name) && (!plan || ["read", "grep", "glob", "wait", "todo"].includes(name));
 }
 
 function failure(text: string): Reply {
@@ -42,6 +69,21 @@ export class NativeMcp {
 	readonly #queue: NativeRequest[] = [];
 	#wake?: () => void;
 	#conversation?: string;
+	#requests = 0;
+
+	get status(): string {
+		return `OMP MCP: ${this.#requests} ${this.#requests === 1 ? "call" : "calls"} handed to OMP · ${this.#tools.map(tool => tool.name).join(", ")}`;
+	}
+
+	/** A separate ACP attachment, not part of the user's text or a system prompt override. */
+	context(tools: readonly Tool[], plan: boolean): ContentBlock | undefined {
+		const active = this.#tools.filter(tool => allowed(tool.name, tools, plan));
+		if (!active.length) return undefined;
+		return {
+			type: "resource",
+			resource: { uri: "omp://session/tools", mimeType: "text/plain", text: guidance(active) },
+		};
+	}
 
 	constructor(tools: readonly Tool[]) {
 		this.#tools = tools;
@@ -61,12 +103,15 @@ export class NativeMcp {
 				const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
 				switch (method) {
 					case "initialize":
-						return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: SERVER_NAME, version: "1" } });
+						return reply({
+							protocolVersion: "2025-03-26", capabilities: { tools: {} },
+							serverInfo: { name: SERVER_NAME, version: "1" }, instructions: guidance(this.#tools),
+						});
 					case "ping": return reply({});
 					case "tools/list":
 						return reply({ tools: this.#tools.map(tool => ({
 							name: `omp_${tool.name}`, inputSchema: tool.parameters,
-							description: description(tool),
+							description: tool.description ? `${usage(tool)}\n${tool.description}` : usage(tool),
 						})) });
 					case "tools/call":
 						server.timeout(request, 0); // A real OMP wait or approval can take minutes.
@@ -176,7 +221,10 @@ export class NativeMcp {
 	take(tools: readonly Tool[], plan: boolean): NativeRequest | undefined {
 		for (let next = this.#queue.shift(); next; next = this.#queue.shift()) {
 			const name = next.call.name;
-			if (tools.some(tool => tool.name === name) && (!plan || ["read", "grep", "glob", "wait", "todo"].includes(name))) return next;
+			if (allowed(name, tools, plan)) {
+				this.#requests++;
+				return next;
+			}
 			next.answer(failure("This tool is not available in the current OMP session or mode."));
 		}
 		return undefined;

@@ -289,10 +289,18 @@ export class ActiveTurn {
 	 */
 	waitingOn(): string | undefined {
 		const running = [...this.#tools.values()].filter(tool => tool.started && !tool.ended);
-		if (running.length === 1 && running[0]) return `Waiting on ${running[0].title}`;
-		if (running.length > 1) return `Waiting on ${running.length} jobs`;
+		if (running.length === 1 && running[0]) {
+			const tool = running[0];
+			return tool.native ? `Waiting on OMP: ${tool.title}` : `Waiting on ${tool.title} (Antigravity)`;
+		}
+		if (running.length > 1) {
+			const native = running.filter(tool => tool.native).length;
+			if (!native) return `Waiting on ${running.length} Antigravity jobs`;
+			if (native === running.length) return `Waiting on ${native} OMP tools`;
+			return `Waiting on OMP (${native}) and Antigravity (${running.length - native})`;
+		}
 		const launched = [...this.#tools.values()].some(tool => tool.ended && tool.name !== undefined && BACKGROUND_LAUNCHERS[tool.name] === true);
-		return launched ? "Waiting on background work" : undefined;
+		return launched ? "Waiting on Antigravity background work" : undefined;
 	}
 
 	#finish(result: Omit<TurnResult, "sawTools">): void {

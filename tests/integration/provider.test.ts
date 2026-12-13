@@ -112,6 +112,23 @@ const prompts = (record: string) =>
 		.filter(message => message.method === "session/prompt").length;
 
 describe("native MCP round trips", () => {
+	test("normal prompts carry the active tool context separately; slash commands stay literal", async () => {
+		const deps = await setup({ "review the list": [chunk("Ready", "a"), endTurn], "/compact": [chunk("Done", "b"), endTurn] });
+		Object.assign(deps.ctx, { agent: { kind: "main" } });
+		deps.config.ompTools = ["todo", "bash"];
+		const first = user("review the list", 1);
+		const one = await runReply(deps, [first]);
+		await runReply(deps, [first, one.message, user("/compact", 2)]);
+		const requests = readFileSync(deps.record, "utf8").trim().split("\n").map(line => JSON.parse(line) as {
+			method: string; params: { prompt: { type: string; resource?: { text: string }; text?: string }[] };
+		}).filter(m => m.method === "session/prompt");
+		const prompt = requests[0]?.params.prompt;
+		expect(prompt?.[0]?.resource?.text).toContain("omp_todo");
+		expect(prompt?.[0]?.resource?.text).not.toContain("omp_bash");
+		expect(prompt?.[1]).toEqual({ type: "text", text: "review the list" });
+		expect(requests[1]?.params.prompt).toEqual([{ type: "text", text: "/compact" }]);
+	});
+
 	const request = { mcp: { id: "acp-1", name: "omp_todo", arguments: { op: "view" } } };
 	const start = async () => {
 		const deps = await setup({ "show list": [request, endTurn] });

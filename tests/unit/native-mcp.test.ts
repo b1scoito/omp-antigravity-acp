@@ -17,6 +17,36 @@ function client(bridge: NativeMcp) {
 }
 
 describe("session-bound OMP MCP grants", () => {
+	test("pruned tools remain discoverable without recommending revoked or plan-blocked writes", async () => {
+		const task = { name: "task", description: "", parameters: { type: "object", required: ["tasks", "i"] } } as Tool;
+		const wait = { name: "wait", description: "", parameters: { type: "object" } } as Tool;
+		const bridge = new NativeMcp([task, wait, tool]);
+		try {
+			const server = bridge.descriptor;
+			if (!("url" in server)) throw new Error("Expected HTTP MCP");
+			const response = await fetch(server.url, {
+				method: "POST", headers: Object.fromEntries(server.headers.map(h => [h.name, h.value])),
+				body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", id: 1 }),
+			});
+			const { result } = await response.json() as { result: { tools: { description: string }[] } };
+			expect(result.tools[0]?.description).toContain("solutionSpace");
+			expect(result.tools[0]?.description).toContain("brief intent");
+			expect(result.tools[1]?.description).toContain("OMP jobs");
+			const guide = bridge.context([task, wait], false);
+			if (guide?.type !== "resource") throw new Error("Missing MCP context");
+			expect(guide.resource.text).toContain("omp_task");
+			expect(guide.resource.text).not.toContain("omp_write");
+			const plan = bridge.context([task, wait, tool], true);
+			if (plan?.type !== "resource") throw new Error("Missing plan context");
+			expect(plan.resource.text).toContain("omp_wait");
+			expect(plan.resource.text).not.toContain("omp_task");
+			expect(plan.resource.text).not.toContain("omp_write");
+			expect(bridge.context([], false)).toBeUndefined();
+		} finally {
+			bridge.close();
+		}
+	});
+
 	test("only the announced arguments in the owning conversation can consume a grant, once", async () => {
 		const bridge = new NativeMcp([tool]);
 		try {

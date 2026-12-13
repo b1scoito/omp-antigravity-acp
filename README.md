@@ -108,9 +108,14 @@ global `~/.omp/agent/antigravity-acp/config.json` and restart OMP:
 { "ompTools": ["task", "wait", "todo", "read", "write"] }
 ```
 
-Ask explicitly, for example: “Use `omp_todo` to show my existing list, then use `omp_task` to
+For normal prompts the editor provides a short guide preferring the enabled tools for new work.
+You can also ask explicitly: “Use `omp_todo` to show my existing list, then use `omp_task` to
 delegate the first open item and `omp_wait` for the result.” `omp_read` and `omp_write` include
 OMP paths such as `agent://`. Only grant tools you want Antigravity to use.
+
+`/antigravity status` shows how many calls were handed to OMP on the current connection.
+Antigravity's own `task-…` jobs stay with Antigravity. The Agent Hub worker tray shows agents,
+not every background command.
 
 These are optional tools on the `omp_native` MCP server. OMP validates, approves and executes
 them in the current session. Antigravity still chooses tools and can use its own instead.
