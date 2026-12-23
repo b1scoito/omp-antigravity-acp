@@ -254,7 +254,7 @@ function applyLayer(base: AgyConfig, layer: Record<string, unknown>, path: strin
 	const tools = stringList(layer, "ompTools", path);
 	if (tools) {
 		for (const name of tools) {
-			if (!["todo", "task", "wait", "read", "write", "edit", "bash", "grep", "glob"].includes(name)) {
+			if (!["todo", "task", "wait", "read", "write", "edit", "bash", "grep", "glob", "eval"].includes(name)) {
 				throw new ConfigError(`${path}: unsupported OMP tool "${name}"`);
 			}
 		}

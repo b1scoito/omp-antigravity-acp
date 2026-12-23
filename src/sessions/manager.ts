@@ -111,6 +111,8 @@ export class LiveSession {
 	title: string | undefined;
 	commands: Array<{ name: string; description?: string }> = [];
 	turn: ActiveTurn | undefined;
+	/** OMP may submit the next message before ACP acknowledges Esc. */
+	turnDone: Promise<TurnOutcome> | undefined;
 	workers?: WorkerObserver;
 	native?: NativeMcp;
 	/** Input the running turn's current OMP message answers (not yet in `digest`). */
@@ -453,7 +455,11 @@ export class SessionManager {
 
 	async #prepare(ompSessionId: string, cwd: string, payload: AgyPayload | undefined, config: AgyConfig, workspace: readonly string[], tools: readonly Tool[]): Promise<PrepareResult> {
 		const reasons: string[] = [];
-		const current = this.#sessions.get(ompSessionId);
+		let current = this.#sessions.get(ompSessionId);
+		if (current?.turn?.phase === "cancelling") {
+			await current.turnDone;
+			current = this.#sessions.get(ompSessionId);
+		}
 		/** The branch ends past (or beside) where the conversation is now: continue from its own turn. */
 		let diverged = false;
 		if (current) {
@@ -700,6 +706,14 @@ export class SessionManager {
 		this.#markDelivered(session.ompSessionId, inputKey, true);
 	}
 
+	/**
+	 * The conversation as an interrupted reply leaves it. An interrupted turn does not move the
+	 * digest, so the next input continues this conversation.
+	 */
+	interruptedPayload(session: LiveSession): AgyPayload {
+		return this.#payload(session, session.turn?.lastMessageId);
+	}
+
 	#payload(session: LiveSession, messageId: string | undefined): AgyPayload {
 		return {
 			type: "ompAntigravityAcp",
@@ -766,12 +780,14 @@ export class SessionManager {
 				return { ...result, payload: this.#payload(session, result.outcome === "completed" ? turn.lastMessageId : undefined) };
 			} finally {
 				session.turn = undefined;
+				session.turnDone = undefined;
 				session.segment = [];
 				session.attached = false;
 				session.phase = session.runtime.state === "closed" ? "closed" : "idle";
 				session.runtime.touch();
 			}
 		})();
+		session.turnDone = done;
 		return { turn, done };
 	}
 

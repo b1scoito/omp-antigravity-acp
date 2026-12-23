@@ -23,6 +23,7 @@ import { type DiagnosticSink, JsonlDiagnosticSink, NULL_SINK } from "./diagnosti
 import { RosterStore } from "./models/store.ts";
 import { registerCommands } from "./omp/commands.ts";
 import { PROVIDER_ID } from "./omp/ids.ts";
+import { INTERRUPTED_TURN } from "./omp/input.ts";
 import { ompMcpServers } from "./omp/mcp.ts";
 import { syncSessionInfo } from "./omp/session-info.ts";
 import { WorkerMonitors } from "./omp/workers.ts";
@@ -125,6 +126,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		loadConfig: cwd => state.loadConfig(cwd).config,
 		contextFor: sessionId => (sessionId ? state.contexts.get(sessionId) : undefined),
 		bindRequest: (sessionId, child) => bindRequest(state, sessionId, child),
+		recordInterruption: (id, checkpoint) => state.apis.get(id)?.appendEntry(INTERRUPTED_TURN, checkpoint),
 		createStream: () => new EventStreamClass(),
 		imagesSupported: () => state.roster.roster?.images === true,
 		// OMP's own marker for tool calls a provider already executed (used by its Cursor provider);

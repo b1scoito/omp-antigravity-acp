@@ -258,8 +258,7 @@ export class ActiveTurn {
 	#onPromptResponse(response: PromptResponse): void {
 		const base = { stopReason: response.stopReason, finalText: this.#finalText, sawEvent: this.#sawEvent, ...(response.usage ? { usage: response.usage } : {}) };
 		if (this.#cancelReason) {
-			const outcome = this.#cancelReason.kind === "cancelled" ? "cancelled" : "failed";
-			this.#finish({ ...base, outcome, error: this.#cancelReason });
+			this.#finish({ ...base, outcome: "cancelled" });
 			return;
 		}
 		if (response.stopReason === "cancelled") {
@@ -306,6 +305,12 @@ export class ActiveTurn {
 	#finish(result: Omit<TurnResult, "sawTools">): void {
 		const done = this.#done;
 		if (!done || this.#phase === "finished") return;
+		// The process can exit or reject its outstanding prompt before acknowledging
+		// session/cancel. Neither should advance an interrupted conversation's head.
+		if (this.#cancelReason) {
+			result.outcome = this.#cancelReason.kind === "cancelled" ? "cancelled" : "failed";
+			result.error = this.#cancelReason;
+		}
 		this.#phase = "finished";
 		this.#native?.endTurn();
 		clearInterval(this.#ticker);
@@ -339,10 +344,8 @@ export class ActiveTurn {
 		if (this.phase === "finished") return;
 		const latest = this.#latestPrompt;
 		this.#graceTimer = setTimeout(() => {
-			const outcome = reason.kind === "cancelled" ? "cancelled" : "failed";
 			this.#finish({
-				outcome,
-				error: reason,
+				outcome: "cancelled",
 				finalText: this.#finalText,
 				sawEvent: this.#sawEvent,
 				...(latest ? { unsettled: latest.catch(() => undefined) } : {}),

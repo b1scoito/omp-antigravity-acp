@@ -184,6 +184,10 @@ async function runPrompt(id: number | string, sessionId: string, state: SessionS
 				const { result } = await response.json() as { result: { content: { text: string }[]; isError: boolean } };
 				await notify(sessionId, { ...call, sessionUpdate: "tool_call_update", status: result.isError ? "failed" : "completed" });
 				await notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${result.isError ? "error" : "ok"}: ${result.content.map(p => p.text).join(" ")}` } });
+			} else if ("waitForCancel" in step) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				prompting.resolve = resolve;
+				await promise;
 			} else if ("sleep" in step) {
 				const { promise, resolve } = Promise.withResolvers<void>();
 				prompting.resolve = resolve;

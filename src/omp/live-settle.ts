@@ -23,9 +23,9 @@ export type CommandFrame = (result: ToolResultMessage, args: Record<string, unkn
 
 /** The host's provider-executed-tool bridge, as far as Antigravity's results use it. */
 export interface LiveBridge {
-	/** Bind worker progress before the first call, and return the host's background command sink. */
-	prepare(worker: boolean): Promise<CommandFrame | undefined>;
-	/** OMP's Task monitor counts execution starts, not streamed tool-call blocks. */
+	/** Bind progress before the first call, and return the host's background command sink. */
+	prepare(): Promise<CommandFrame | undefined>;
+	/** The working row and Task monitors need execution starts, not just streamed blocks. */
 	start?(call: ToolCall): void;
 	/** End a call's card with its result. */
 	settle(result: ToolResultMessage): void;
@@ -53,15 +53,15 @@ export function liveBridge(options: unknown, branch: () => readonly unknown[] = 
 				// Cosmetic: the result still reaches the transcript through `cursorOnToolResult`.
 			});
 	};
-	let workerFrames: CommandFrame | undefined;
+	let frames: CommandFrame | undefined;
 	const settle = (result: ToolResultMessage) => {
-		if (workerFrames) return workerFrames(result, {}, true);
+		if (frames) return frames(result, {}, true);
 		withHandlers(handlers => {
 			if (typeof handlers.editSettled === "function") handlers.editSettled(result);
 		});
 	};
 	const live: LiveBridge = {
-		async prepare(worker) {
+		async prepare() {
 			// editSettled hard-codes "edit", so it cannot park a bash card. OMP 19.5.1's
 			// Cursor bridge exposes the session's event sink; other hosts may not.
 			const handlers = await handlersForSession().catch(() => undefined);
@@ -80,17 +80,13 @@ export function liveBridge(options: unknown, branch: () => readonly unknown[] = 
 				if (start) emit({ type: "tool_execution_end", toolCallId, toolName, result: frame, isError });
 				else emit({ type: "tool_execution_update", toolCallId, toolName, args, partialResult: frame });
 			};
-			// The main UI already creates cards from the stream. Only headless Task workers
-			// need an explicit start; their matching end must carry the actual tool name.
-			if (worker) {
-				workerFrames = send;
-				live.start = call => {
-					const args = typeof options.transformToolCallArguments === "function"
-						? options.transformToolCallArguments(call.arguments, call.name) : call.arguments;
-					const intent = call.intent && typeof options.sanitizeToolText === "function" ? options.sanitizeToolText(call.intent) : call.intent;
-					emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args, intent });
-				};
-			}
+			frames = send;
+			live.start = call => {
+				const args = typeof options.transformToolCallArguments === "function"
+					? options.transformToolCallArguments(call.arguments, call.name) : call.arguments;
+				const intent = call.intent && typeof options.sanitizeToolText === "function" ? options.sanitizeToolText(call.intent) : call.intent;
+				emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args, intent });
+			};
 			return send;
 		},
 		settle,

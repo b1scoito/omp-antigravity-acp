@@ -32,7 +32,8 @@ describe("config", () => {
 
 	test("only the operator can grant named OMP tools over MCP", () => {
 		expect(loadConfig(files()).config.ompTools).toEqual([]);
-		expect(loadConfig(files({ ompTools: ["todo", "task"] })).config.ompTools).toEqual(["todo", "task"]);
+		expect(loadConfig(files({ ompTools: ["todo", "task", "eval"] })).config.ompTools).toEqual(["todo", "task", "eval"]);
+		expect(() => loadConfig(files(undefined, { ompTools: ["eval"] }))).toThrow("global config");
 		expect(() => loadConfig(files({ ompTools: ["*"] }))).toThrow("unsupported OMP tool");
 		expect(() => loadConfig(files(undefined, { ompTools: ["bash"] }))).toThrow("global config");
 	});

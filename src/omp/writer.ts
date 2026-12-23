@@ -321,10 +321,10 @@ export class MessageWriter implements TurnSink {
 		this.#stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.output });
 	}
 
-	/** Only an outstanding local MCP request is runnable. ACP's own calls stay marked resolved. */
-	requestTool(call: ToolCall, payload: AgyPayload, continues: string): void {
+	/** Only outstanding local MCP requests are runnable. ACP's own calls stay marked resolved. */
+	requestTools(requests: readonly { call: ToolCall }[], payload: AgyPayload, continues: string): void {
 		this.#settleTools(continues);
-		this.#emitCall(call);
+		for (const { call } of requests) this.#emitCall(call);
 		this.#finished = true;
 		this.output.stopReason = "toolUse";
 		this.output.providerPayload = payload as unknown as AssistantMessage["providerPayload"];

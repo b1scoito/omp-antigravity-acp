@@ -28,7 +28,10 @@
   normal requests include a separate `omp://session/tools` attachment preferring the available
   OMP tools for new work. It contains no conversation data or command output.
   These tools run in OMP, not Antigravity's sandbox. A `task` may use other models and their
-  own tool grants; `bash`, `edit` and `write` can change files. Enable only the tools you need.
+  own tool grants; `bash`, `edit` and `write` can change files. `eval` runs code in OMP's persistent
+  kernel and can access its state. Batching does not grant tools: every requested tool must be
+  enabled and available, and OMP validates and approves each call separately. Enable only the
+  tools you need.
 * **Worker monitors.** With native cards, the extension checks the current Antigravity conversation's
   local child descriptors and newly recorded responses under `~/.gemini/antigravity-cli/brain`.
   OMP stores the worker label, model, timing, usage, tool names, intent summaries, completion receipts and

@@ -6,7 +6,7 @@ import { AgyError } from "../../src/acp/errors.ts";
 import { Flag } from "@oh-my-pi/pi-ai/error";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { answerPrompt, askUser } from "../../src/omp/ask.ts";
-import { buildHandoff, composerPrompt, extractInput, historyBefore, unseenMessages } from "../../src/omp/input.ts";
+import { buildHandoff, composerPrompt, extractInput, historyBefore, INTERRUPTED_TURN, unseenMessages } from "../../src/omp/input.ts";
 import { askResult, editPreview, toOmpToolResult } from "../../src/omp/tools.ts";
 import { liveBridge } from "../../src/omp/live-settle.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -130,6 +130,18 @@ describe("extractInput", () => {
 		})();
 		expect(error).toBeInstanceOf(AgyError);
 		expect((error as AgyError).kind).toBe("replay-refused");
+	});
+
+	test("an omitted empty Esc reply does not resend the old request or revive a different branch", () => {
+		const checkpoint = { type: "custom", customType: INTERRUPTED_TURN, data: { timestamp: 4, inputTimestamp: 3, payload: payload("interrupted") } };
+		const previous = assistant("answer", payload("older"));
+		const messages = [previous, user("already sent", 3), user("continue", 5)];
+		const input = extractInput(ctx(messages), true, false, () => [checkpoint]);
+		expect(input.blocks).toEqual([{ type: "text", text: "continue" }]);
+		expect(input.payload?.digest).toBe("interrupted");
+		const unrelated = extractInput(ctx([previous, user("different", 7), user("continue", 8)]), true, false, () => [checkpoint]);
+		expect(unrelated.payload?.digest).toBe("older");
+		expect(unrelated.blocks).toEqual([{ type: "text", text: "different" }, { type: "text", text: "continue" }]);
 	});
 
 	test("the input key is stable for the same messages and differs for new ones", () => {
@@ -494,7 +506,7 @@ describe("MessageWriter", () => {
 	test("reads number source once, preserve indentation and mark partial ranges", () => {
 		const read = (output: string) => toOmpToolResult({ id: "r", phase: "end", title: "read", paths: [], status: "completed", output }, "read");
 		expect(read("Showing lines 5-7 of 20\n5:   code\n6: 6: literal\n7:").details).toEqual({
-			kind: "file", displayContent: { startLine: 5, text: "  code\n6: literal\n" },
+			kind: "file", totalLines: 20, displayContent: { startLine: 5, text: "  code\n6: literal\n" },
 		});
 		expect(read("Partial read (lines 5-7 of 20). Showing bytes 0-4 of 45 in this line range, truncated.\n5: abcd")).toMatchObject({
 			details: { displayContent: { startLine: 5, text: "abcd" }, meta: { truncation: { outputBytes: 4, totalBytes: 45, shownRange: { start: 5, end: 5 } } } },

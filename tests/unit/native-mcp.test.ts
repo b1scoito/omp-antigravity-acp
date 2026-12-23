@@ -9,10 +9,10 @@ function client(bridge: NativeMcp) {
 	const server = bridge.descriptor;
 	if (!("url" in server)) throw new Error("Expected HTTP MCP");
 	const headers = Object.fromEntries(server.headers.map(h => [h.name, h.value]));
-	return (conversation = "one", args = input.Arguments, auth = headers) => fetch(server.url, {
+	return (conversation = "one", args: object = input.Arguments, auth = headers, name = input.ToolName) => fetch(server.url, {
 		method: "POST", headers: auth,
 		body: JSON.stringify({ jsonrpc: "2.0", method: "tools/call", id: 1,
-			params: { name: input.ToolName, arguments: args, _meta: { "antigravity.google/conversation_id": conversation } } }),
+			params: { name, arguments: args, _meta: { "antigravity.google/conversation_id": conversation } } }),
 	});
 }
 
@@ -53,7 +53,7 @@ describe("session-bound OMP MCP grants", () => {
 			const call = client(bridge);
 			const ready = Promise.withResolvers<NativeRequest>();
 			bridge.listen("one", () => {
-				const request = bridge.take([tool], false);
+				const [request] = bridge.take([tool], false);
 				if (request) ready.resolve(request);
 			});
 			bridge.observe("call", input, false);
@@ -77,7 +77,7 @@ describe("session-bound OMP MCP grants", () => {
 			const call = client(bridge);
 			let executions = 0;
 			bridge.listen("one", () => {
-				const request = bridge.take([tool], false);
+				const [request] = bridge.take([tool], false);
 				if (!request) return;
 				executions++;
 				request.answer({ content: [{ type: "text", text: "saved" }], isError: false });
@@ -89,6 +89,53 @@ describe("session-bound OMP MCP grants", () => {
 			bridge.observe("write", input, false);
 			expect(await (await early).json()).toMatchObject({ result: { content: [{ text: "saved" }], isError: false } });
 			expect(executions).toBe(1);
+		} finally {
+			bridge.close();
+		}
+	});
+
+	test("concurrent calls keep ACP order, intent and separate answers when HTTP arrives backwards", async () => {
+		const bridge = new NativeMcp([tool]);
+		try {
+			const call = client(bridge);
+			const next = { path: "second", content: "other", i: "Writing second file" };
+			bridge.observe("a", { ...input, toolSummary: "Writing first file" }, false);
+			bridge.observe("b", { ...input, Arguments: next }, false);
+			const arrived = Promise.withResolvers<void>();
+			const both = Promise.withResolvers<void>();
+			let count = 0;
+			bridge.listen("one", () => (++count === 1 ? arrived : both).resolve());
+			const second = call("one", next);
+			await arrived.promise;
+			const first = call();
+			await both.promise;
+			const batch = bridge.take([tool], false);
+			expect(batch.map(r => r.call.intent)).toEqual(["Writing first file", "Writing second file"]);
+			expect(batch[0]?.call.id).not.toBe(batch[1]?.call.id);
+			batch[1]?.answer({ isError: true, content: [{ type: "text", text: "denied" }] });
+			batch[0]?.answer({ isError: false, content: [{ type: "text", text: "saved" }] });
+			expect(await (await first).json()).toMatchObject({ result: { isError: false, content: [{ text: "saved" }] } });
+			expect(await (await second).json()).toMatchObject({ result: { isError: true, content: [{ text: "denied" }] } });
+		} finally {
+			bridge.close();
+		}
+	});
+
+	test("a disabled, oversized or plan-blocked batch cannot dispatch even its permitted sibling", async () => {
+		const tools = [{ ...tool, name: "read" }, { ...tool, name: "bash" }];
+		const bridge = new NativeMcp(tools);
+		const read = { name: "read", arguments: { path: "file" } };
+		try {
+			const call = client(bridge);
+			const dispatched: NativeRequest[] = [];
+			bridge.listen("one", () => dispatched.push(...bridge.take(tools, true)));
+			for (const calls of [[read, { name: "bash", arguments: { command: "pwd" } }], [read, { name: "eval", arguments: {} }], Array(9).fill(read)]) {
+				const args = { calls };
+				bridge.observe("b", { ServerName: SERVER_NAME, ToolName: "omp_batch", Arguments: args }, false);
+				expect(await (await call("one", args, undefined, "omp_batch")).json()).toMatchObject({ result: { isError: true } });
+				bridge.observe("b", { ServerName: SERVER_NAME, ToolName: "omp_batch" }, true);
+			}
+			expect(dispatched).toEqual([]);
 		} finally {
 			bridge.close();
 		}

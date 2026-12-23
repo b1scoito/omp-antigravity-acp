@@ -179,6 +179,21 @@ describe("turns", () => {
 		expect(next.outcome).toBe("completed");
 	});
 
+	test("closing OMP before the cancellation acknowledgement preserves the interrupted head", async () => {
+		const h = start({ ignoreCancel: true, prompts: { long: [{ waitForCancel: true }] } });
+		const cwd = tempDir().path;
+		const config = testConfig();
+		const { session } = await h.manager.prepare("omp-1", cwd, undefined, config);
+		const esc = new AbortController();
+		const run = await h.manager.startTurn(session, text("long"), "k1", new RecordingSink(), denyAll, esc.signal, config);
+		const checkpoint = h.manager.interruptedPayload(session);
+		esc.abort();
+		await h.manager.shutdownAll();
+		expect((await run.done).outcome).toBe("cancelled");
+		const restored = await h.manager.prepare("omp-1", cwd, checkpoint, config);
+		expect(restored.session.agySessionId).toBe(session.agySessionId);
+	});
+
 	test("a reply aborted while the cancelled turn settles does not take the turn of the reply after it", async () => {
 		const h = start({ ignoreCancel: true, prompts: { long: [{ sleep: 700 }, endTurn], third: [chunk("Third."), endTurn] } });
 		const cwd = tempDir().path;

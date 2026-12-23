@@ -9,6 +9,7 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgyConfig } from "../../src/config/schema.ts";
+import { INTERRUPTED_TURN } from "../../src/omp/input.ts";
 import { createStreamSimple, steerReply } from "../../src/omp/provider.ts";
 import { isAgyPayload } from "../../src/sessions/manager.ts";
 import { type Harness, harness, tempDir, testConfig } from "../helpers.ts";
@@ -35,7 +36,7 @@ interface Reply {
 	results: ToolResultMessage[];
 }
 
-type Setup = { h: Harness; cwd: string; jobs: Job[]; record: string; ctx: ExtensionContext; config: AgyConfig; sink: { push(event: AssistantMessageEvent): void } };
+type Setup = { h: Harness; cwd: string; jobs: Job[]; branch: unknown[]; record: string; ctx: ExtensionContext; config: AgyConfig; sink: { push(event: AssistantMessageEvent): void } };
 
 async function setup(prompts: Record<string, unknown[]>, timeouts: Partial<AgyConfig["timeouts"]> = {}, branch: unknown[] = []): Promise<Setup> {
 	const record = join(tempDir().path, "inbound.jsonl");
@@ -66,7 +67,7 @@ async function setup(prompts: Record<string, unknown[]>, timeouts: Partial<AgyCo
 			return true;
 		},
 	} as unknown as ExtensionContext;
-	return { h, cwd, jobs, record, ctx, config, sink: { push() {} } };
+	return { h, cwd, jobs, branch, record, ctx, config, sink: { push() {} } };
 }
 
 /** Runs streamSimple with a recording stream and resolves at its terminal event. */
@@ -75,6 +76,7 @@ function runReply(
 	messages: Message[],
 	liveSteering?: LiveSteering,
 	cursorExecHandlers?: unknown,
+	signal?: AbortSignal,
 ): Promise<Reply> {
 	const { promise, resolve } = Promise.withResolvers<Reply>();
 	const results: ToolResultMessage[] = [];
@@ -89,6 +91,7 @@ function runReply(
 		loadConfig: () => deps.config,
 		contextFor: () => deps.ctx,
 		bindRequest: () => deps.ctx,
+		recordInterruption: (_id, data) => deps.branch.push({ type: "custom", customType: INTERRUPTED_TURN, data }),
 		createStream: () => ({ push: (event: AssistantMessageEvent) => deps.sink.push(event) }) as unknown as AssistantMessageEventStream,
 		imagesSupported: () => false,
 		executedMarker: MARKER,
@@ -99,6 +102,7 @@ function runReply(
 		cwd: deps.cwd,
 		cursorOnToolResult: (result: ToolResultMessage) => results.push(result),
 		cursorExecHandlers,
+		signal,
 		...(liveSteering ? { liveSteering } : {}),
 	} as never);
 	return promise;
@@ -154,6 +158,28 @@ describe("native MCP round trips", () => {
 		const two = await runReply(deps, [first, one.message, result]);
 		expect(textOf(two.message)).toBe("error: List denied");
 		expect(two.results).toEqual([]);
+		expect(prompts(deps.record)).toBe(1);
+	});
+
+	test("a native batch returns each result to the right call, including a denial, in request order", async () => {
+		const calls = [
+			{ name: "todo", arguments: { op: "view", i: "Checking plan" } },
+			{ name: "todo", arguments: { op: "append", items: ["Test"], i: "Adding test task" } },
+		];
+		const deps = await setup({ "check tasks": [{ mcp: { id: "batch", name: "omp_batch", arguments: { calls } } }, endTurn] });
+		Object.assign(deps.ctx, { agent: { kind: "main" } });
+		deps.config.ompTools = ["todo"];
+		const first = user("check tasks");
+		const one = await runReply(deps, [first]);
+		const tools = one.message.content.filter(b => b.type === "toolCall");
+		expect(one.message.stopReason).toBe("toolUse");
+		expect(tools.map(t => [t.name, t.intent])).toEqual([["todo", "Checking plan"], ["todo", "Adding test task"]]);
+		const results = tools.map((t, i): ToolResultMessage => ({
+			role: "toolResult", toolCallId: t.id, toolName: t.name, timestamp: 5 + i, isError: i === 1,
+			content: [{ type: "text", text: i === 1 ? "denied" : "existing list" }],
+		}));
+		const two = await runReply(deps, [first, one.message, ...results.reverse()]);
+		expect(textOf(two.message)).toBe("ok: 1. todo: ok existing list 2. todo: error denied");
 		expect(prompts(deps.record)).toBe(1);
 	});
 
@@ -255,7 +281,10 @@ describe("replies across one Antigravity turn", () => {
 		expect(two.results).toMatchObject([{ toolCallId: "stop", toolName: "manage_task" }]);
 		expect(two.message.content.filter(block => block.type === "toolCall").map(block => block.name)).toEqual(["manage_task"]);
 		expect(frames).toMatchObject([
+			{ type: "tool_execution_start", toolName: "bash", toolCallId: "compare", args: { command: "compare" } },
 			{ type: "tool_execution_end", toolName: "bash", toolCallId: "compare", result: { details: { async: { state: "running" } } } },
+			{ type: "tool_execution_start", toolName: "manage_task", toolCallId: "stop" },
+			{ type: "tool_execution_end", toolName: "manage_task", toolCallId: "stop" },
 			{ type: "tool_execution_update", toolName: "bash", toolCallId: "compare", partialResult: { isError: true, details: { exitCode: -1, async: { state: "cancelled", jobId: "job-1" } } } },
 		]);
 		expect(prompts(deps.record)).toBe(2);
@@ -449,6 +478,41 @@ describe("replies across one Antigravity turn", () => {
 		const two = await runReply(deps, [first, one.message, queued]);
 		expect(textOf(two.message)).toBe("Switched to tabs.");
 		expect(prompts(deps.record)).toBe(2);
+	});
+
+	test("Esc during a new conversation's first reply keeps that conversation; history is handed over once", async () => {
+		const deps = await setup({
+			"long task": [chunk("Working on it.", "step-1"), { waitForCancel: true }],
+			"go on": [chunk("Continuing.", "step-3"), endTurn],
+		});
+		// The branch still names an older Antigravity conversation that can no longer be continued.
+		const older = {
+			role: "assistant", content: [{ type: "text", text: "Earlier answer." }], provider: "agy", api: "x", model: "m", stopReason: "stop", timestamp: 2,
+			providerPayload: { type: "ompAntigravityAcp", v: 1, sessionId: "gone", cwd: deps.cwd, digest: "old", turns: 3, history: true },
+		} as unknown as AssistantMessage;
+		const before = [user("earlier question", 1), older, user("long task", 3)];
+		const esc = new AbortController();
+		const partial = Promise.withResolvers<AssistantMessage>();
+		const pending = runReply(deps, before, undefined, undefined, esc.signal);
+		const push = deps.sink.push;
+		deps.sink.push = event => {
+			// OMP keeps a copy of the streaming partial; it does not wait for the provider's own ending.
+			if (event.type === "text_delta") partial.resolve(event.partial);
+			push(event);
+		};
+		const live = await partial.promise;
+		const aborted: AssistantMessage = { ...live, providerPayload: undefined, stopReason: "aborted" };
+		esc.abort();
+		await pending;
+		const id = deps.h.manager.session("omp-1")?.agySessionId;
+		expect(deps.branch).toMatchObject([{ data: { timestamp: aborted.timestamp, payload: { sessionId: id, messageId: "step-1" } } }]);
+		await deps.h.manager.shutdownAll();
+
+		const next = await runReply(deps, [...before, aborted, user("go on", 5)]);
+		expect(textOf(next.message)).toBe("Continuing.");
+		const sent = readFileSync(deps.record, "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: { sessionId?: string; prompt?: unknown } }).filter(m => m.method === "session/prompt");
+		expect(sent.map(m => m.params?.sessionId)).toEqual([id, id]);
+		expect(sent.map(m => JSON.stringify(m.params?.prompt).includes("earlier question"))).toEqual([true, false]);
 	});
 
 	test("a session imported from Antigravity continues that conversation instead of handing its transcript over", async () => {

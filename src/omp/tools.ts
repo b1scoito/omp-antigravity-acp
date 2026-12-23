@@ -389,12 +389,13 @@ function readDetails(text: string) {
 		lines[i] = line.slice(prefix.length + (line[prefix.length] === " " ? 1 : 0));
 	}
 	const displayContent = { text: lines.join("\n"), startLine };
-	if (!partial) return { kind: "file", displayContent };
+	const totalLines = Number(header[3] ?? header[6]);
+	if (!partial) return { kind: "file", totalLines, displayContent };
 	const truncation = {
 		direction: "head", truncatedBy: "bytes", totalLines: Number(header[6]), totalBytes: Number(header[8]),
 		outputLines: lines.length, outputBytes: Number(header[7]), shownRange: { start: startLine, end: last },
 	};
-	return { kind: "file", displayContent, meta: { truncation } };
+	return { kind: "file", totalLines, displayContent, meta: { truncation } };
 }
 
 export function toOmpToolResult(event: ToolEvent, toolName: string): ToolResultMessage {

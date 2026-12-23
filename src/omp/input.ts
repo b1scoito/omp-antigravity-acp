@@ -16,6 +16,30 @@ import { AgyError } from "../acp/errors.ts";
 import type { ContentBlock } from "../acp/types.ts";
 import { type AgyPayload, isAgyPayload } from "../sessions/manager.ts";
 import { PROVIDER_ID } from "./ids.ts";
+import { isRecord } from "../util/guards.ts";
+
+export const INTERRUPTED_TURN = "agy-interrupted-turn";
+
+/** OMP strips provider payloads from streaming partials. Keep only the resume point, never message content. */
+export interface InterruptedTurn {
+	timestamp: number;
+	inputTimestamp?: number;
+	payload: AgyPayload;
+}
+
+function lastInterruption(branch: readonly unknown[]): InterruptedTurn | undefined {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (!isRecord(entry)) continue;
+		if (entry.type === "message" && isRecord(entry.message) && isAgyPayload(entry.message.providerPayload)) break;
+		if (entry.type !== "custom" || entry.customType !== INTERRUPTED_TURN) continue;
+		const data = entry.data;
+		if (isRecord(data) && typeof data.timestamp === "number" && isAgyPayload(data.payload)) {
+			return { timestamp: data.timestamp, inputTimestamp: typeof data.inputTimestamp === "number" ? data.inputTimestamp : undefined, payload: data.payload };
+		}
+	}
+	return undefined;
+}
 
 export interface TurnInput {
 	/** The new input: trailing user and OMP follow-up messages. */
@@ -90,13 +114,35 @@ export function userBlocks(message: Extract<Message, { role: "user" }>, imagesSu
 	return blocks;
 }
 
-export function extractInput(context: Context, imagesSupported: boolean, continuingTool = false): TurnInput {
+export function extractInput(context: Context, imagesSupported: boolean, continuingTool = false, branch?: () => readonly unknown[]): TurnInput {
 	const messages = context.messages;
 	let start = messages.length;
 	while (start > 0) {
 		const message = messages[start - 1];
 		if (!message || message.role === "assistant" || message.role === "toolResult") break;
 		start--;
+	}
+	let payload: AgyPayload | undefined;
+	let since = 0;
+	let interrupted: InterruptedTurn | undefined;
+	let checked = false;
+	const checkpoint = () => {
+		if (!checked && branch) interrupted = lastInterruption(branch());
+		checked = true;
+		return interrupted;
+	};
+	// OMP omits empty interrupted replies in the provider view, joining the already
+	// delivered input to the new one. Split at that exact input, not at a text match.
+	if (branch && messages.length - start > 1) {
+		const interrupted = checkpoint();
+		if (interrupted?.inputTimestamp !== undefined) {
+			for (let i = start; i < messages.length - 1; i++) {
+				if (messages[i]?.timestamp !== interrupted.inputTimestamp) continue;
+				start = since = i + 1;
+				payload = interrupted.payload;
+				break;
+			}
+		}
 	}
 	if (start === messages.length && !continuingTool) {
 		throw new AgyError(
@@ -115,15 +161,15 @@ export function extractInput(context: Context, imagesSupported: boolean, continu
 		if (message.role === "user") blocks.push(...userBlocks(message, imagesSupported));
 	}
 
-	let payload: AgyPayload | undefined;
-	let since = 0;
-	for (let i = start - 1; i >= 0; i--) {
+	for (let i = start - 1; !payload && i >= 0; i--) {
 		const message = messages[i];
-		if (message?.role === "assistant" && isAgyPayload(message.providerPayload)) {
-			payload = message.providerPayload;
-			since = i + 1;
-			break;
+		if (message?.role !== "assistant") continue;
+		if (isAgyPayload(message.providerPayload)) payload = message.providerPayload;
+		else if (branch && message.provider === PROVIDER_ID && message.stopReason === "aborted") {
+			const interrupted = checkpoint();
+			if (interrupted?.timestamp === message.timestamp) payload = interrupted.payload;
 		}
+		if (payload) since = i + 1;
 	}
 
 	const key = createHash("sha256")

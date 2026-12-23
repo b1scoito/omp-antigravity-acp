@@ -64,7 +64,8 @@ one Antigravity turn.
 
 - The thinking level selects the model's Antigravity reasoning level (for Gemini 4 Neon: low,
   medium, high, xhigh).
-- Esc cancels the turn.
+- Esc cancels the turn. The next message continues the same Antigravity conversation, even
+  when you interrupted its first reply. This also works after resuming the OMP session.
 - `/login` has an entry named "Antigravity (agy CLI)". It runs `agy login`, or confirms an
   existing sign-in. Credentials stay with `agy`; OMP stores only a marker.
 - Approvals follow your OMP approval settings (`tools.approvalMode`, `tools.approval`,
@@ -118,7 +119,10 @@ Antigravity's own `task-…` jobs stay with Antigravity. The Agent Hub worker tr
 not every background command.
 
 These are optional tools on the `omp_native` MCP server. OMP validates, approves and executes
-them in the current session. Antigravity still chooses tools and can use its own instead.
+them in the current session. Concurrent requests can appear together in one reply, with a
+separate result for each call. Ask for `omp_batch` to group up to eight independent `read`,
+`grep`, `glob`, `bash` or `todo` calls from your enabled tools. The optional `eval` grant
+allows Python and JS in OMP's persistent kernel. Antigravity still chooses tools and can use its own instead.
 The bridge is off by default, unavailable to workers and disabled with `sandbox: true`.
 
 ### Workers and model switches
@@ -183,7 +187,7 @@ interrupting all their conversations. The monitors do not support Agent Hub chat
 - Rewinding, editing or forking the OMP branch forks the Antigravity conversation after the same
   turn (Antigravity's own per-turn fork), so it continues from exactly what the branch shows.
 - A message you type while Antigravity works goes into the running turn at once (Antigravity's
-  steering): the reply ends there once it shows something, your message follows it, and the next
+  steering): even during a quiet wait, the reply ends, your message follows it, and the next
   reply continues the turn. On OMP 19.5.1, running commands move to background jobs at this
   boundary; their output or failure updates the original Bash card instead of repeating the command.
 - While Antigravity waits on its own background work (long commands, CI watchers, subagents), the

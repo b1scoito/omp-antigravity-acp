@@ -67,7 +67,7 @@
     "ompTools": {
       "description": "Global only. Allow these active OMP tools to be requested over MCP in main sessions outside the sandbox.",
       "type": "array",
-      "items": { "enum": ["todo", "task", "wait", "read", "write", "edit", "bash", "grep", "glob"] },
+      "items": { "enum": ["todo", "task", "wait", "read", "write", "edit", "bash", "grep", "glob", "eval"] },
       "default": []
     },
     "timeouts": {

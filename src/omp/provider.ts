@@ -6,7 +6,7 @@
  * OMP tool instead suspends the ACP reply until OMP's normal tool loop supplies its result.
  */
 
-import type { Api, AssistantMessageEventStream, Context, Model, OAuthLoginCallbacks, SimpleStreamOptions, UsageProvider } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessageEventStream, Context, Model, OAuthLoginCallbacks, SimpleStreamOptions, ToolResultMessage, UsageProvider } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext, ProviderConfig, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { AgyError, asAgyError } from "../acp/errors.ts";
 import type { AgyConfig } from "../config/schema.ts";
@@ -20,7 +20,7 @@ import type { NativeRequest } from "../sessions/native-mcp.ts";
 import type { AgyPayload, LiveSession, SessionManager, TurnOutcome, TurnRun } from "../sessions/manager.ts";
 import { answerPrompt, askUser } from "./ask.ts";
 import { BackgroundWait } from "./background.ts";
-import { buildHandoff, composerPrompt, extractInput, historyBefore, isJobNotice, unseenMessages, userBlocks } from "./input.ts";
+import { buildHandoff, composerPrompt, extractInput, historyBefore, type InterruptedTurn, isJobNotice, unseenMessages, userBlocks } from "./input.ts";
 import { type CommandFrame, liveBridge } from "./live-settle.ts";
 import { todoHandoff, todoState } from "./todos.ts";
 import { askResult } from "./tools.ts";
@@ -88,6 +88,7 @@ export interface ProviderDeps {
 	contextFor(sessionId: string | undefined): ExtensionContext | undefined;
 	/** The context of the session a reply is requested for (its id may be new; see `bindRequest`). */
 	bindRequest(sessionId: string, child: boolean): ExtensionContext | undefined;
+	recordInterruption(sessionId: string, checkpoint: InterruptedTurn): void;
 	createStream(): AssistantMessageEventStream;
 	imagesSupported(): boolean;
 	/** OMP's provider-executed tool-call marker, when the host exposes it. */
@@ -107,7 +108,7 @@ export interface Detached {
 	wait: BackgroundWait | undefined;
 	/** Steering already sent into the turn: its OMP message arrives as the next input. */
 	steered: Set<string>;
-	native?: NativeRequest;
+	native?: NativeRequest[];
 }
 
 /**
@@ -200,15 +201,22 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 		 */
 		const drive = async (session: LiveSession, run: TurnRun, held: BackgroundWait | undefined, agyConfig: AgyConfig): Promise<TurnOutcome | undefined> => {
 			const stop = new AbortController();
-			const split = Promise.withResolvers<{ steer?: ContentBlock[]; native?: NativeRequest }>();
+			const split = Promise.withResolvers<{ steer?: ContentBlock[]; native?: NativeRequest[] }>();
 			const bridge = session.native;
+			let batchTimer: Timer | undefined;
 			bridge?.listen(session.agySessionId, () => {
-				if (session.turn !== run.turn || run.turn.phase === "cancelling") return;
-				const native = bridge.take(tools, session.state.mode === "plan");
-				if (native) {
-					bridge.pause();
-					split.resolve({ native });
-				}
+				if (batchTimer) return;
+				// Parallel calls arrive on separate HTTP connections. Collect the burst
+				// without waiting on a sibling that might need its own approval first.
+				batchTimer = setTimeout(() => {
+					batchTimer = undefined;
+					if (session.turn !== run.turn || run.turn.phase === "cancelling") return;
+					const native = bridge.take(tools, session.state.mode === "plan");
+					if (native.length) {
+						bridge.pause();
+						split.resolve({ native });
+					}
+				}, 10);
 			});
 			const live = () => session.turn === run.turn && (run.turn.phase === "generating" || run.turn.phase === "tool-running");
 			const deliver = (blocks: ContentBlock[]): boolean => {
@@ -241,6 +249,21 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				return true;
 			};
 			steerable.set(session.ompSessionId, steerNow);
+			// Esc snapshots a masked partial without waiting for session/cancel. Pin the
+			// conversation on this branch before OMP starts the next request.
+			const interrupted = () => {
+				if (session.turn !== run.turn || run.turn.phase === "finished") return;
+				const checkpoint = deps.manager.interruptedPayload(session);
+				deps.recordInterruption(session.ompSessionId, {
+					timestamp: writer.output.timestamp,
+					inputTimestamp: context.messages.at(-1)?.timestamp,
+					payload: checkpoint,
+				});
+				// OMP persists the partial immediately. Pair open calls before it
+				// drains provider results, not when agy acknowledges cancellation.
+				writer.fail(new AgyError("cancelled", "Cancelled by the user"), checkpoint, true);
+			};
+			options?.signal?.addEventListener("abort", interrupted, { once: true });
 			// An MCP client needs a listening provider throughout the turn, including idle waits.
 			const after = bridge ? 0 : agyConfig.timeouts.backgroundAfterMs;
 			const timer =
@@ -301,10 +324,12 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				}
 				detached.set(session.ompSessionId, { session, run, buffer, wait, native, steered: new Set((steer ?? []).flatMap(block => steeringKey(block) ?? [])) });
 				writer.addUsage(undefined, session.usage);
-				if (native) writer.requestTool(native.call, payload, CONTINUES);
+				if (native) writer.requestTools(native, payload, CONTINUES);
 				else writer.finish(payload, CONTINUES);
 				return undefined;
 			} finally {
+				options?.signal?.removeEventListener("abort", interrupted);
+				clearTimeout(batchTimer);
 				bridge?.pause();
 				if (steerable.get(session.ompSessionId) === steerNow) steerable.delete(session.ompSessionId);
 				clearInterval(timer);
@@ -339,8 +364,8 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				}
 				const shared = worker ? workerContext(ctx) : undefined;
 				const held = detached.get(sessionId);
-				const input = extractInput(context, deps.imagesSupported(), !!held?.native);
-				if ((worker || ctx?.startAsyncJob) && config.toolRendering === "native") frames = await cards?.prepare(worker);
+				const input = extractInput(context, deps.imagesSupported(), !!held?.native, () => branchOf(ctx));
+				if (config.toolRendering === "native") frames = await cards?.prepare();
 				// OMP's wake-up after Antigravity work it showed as jobs: Antigravity already has those results.
 				let fresh = tools.length ? input.blocks : input.blocks.filter(block => !isJobNotice(block));
 				const asker = createPermissionAsker(() => deps.contextFor(sessionId), cwd);
@@ -352,18 +377,27 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 
 				if (held) {
 					if (held.native) {
-						const { call, answer } = held.native;
-						const response = context.messages.findLast(m => m.role === "toolResult" && m.toolCallId === call.id);
-						if (response?.role !== "toolResult" || response.toolName !== call.name ||
-							input.payload?.sessionId !== held.session.agySessionId || input.payload.digest !== held.session.digest) {
+						// Validate the complete batch before answering any request. OMP may
+						// finish siblings out of order, and several can have the same name.
+						const results = new Map<string, ToolResultMessage>();
+						for (let i = context.messages.length - 1; i >= input.since; i--) {
+							const message = context.messages[i];
+							if (message?.role === "toolResult") results.set(message.toolCallId, message);
+						}
+						if (input.payload?.sessionId !== held.session.agySessionId || input.payload.digest !== held.session.digest ||
+							held.native.some(({ call }) => results.get(call.id)?.toolName !== call.name)) {
 							cancelPendingTool(deps.manager, sessionId);
 							throw new AgyError("replay-refused", "Missing or mismatched OMP tool result. Antigravity was stopped without repeating the call.");
 						}
-						// Completed OMP jobs are news to agy. Return them alongside the tool
-						// result rather than interrupting its still-open MCP request with a prompt.
-						const content = response.content.filter(b => b.type === "text" || b.type === "image");
-						for (const block of fresh) if (block.type === "text" && isJobNotice(block)) content.push(block);
-						answer({ content, isError: response.isError });
+						for (const request of held.native) {
+							const response = results.get(request.call.id)!;
+							const content = response.content.filter(b => b.type === "text" || b.type === "image");
+							// Deliver job notices once, without interrupting the pending MCP calls.
+							if (request === held.native.at(-1)) {
+								for (const block of fresh) if (block.type === "text" && isJobNotice(block)) content.push(block);
+							}
+							request.answer({ content, isError: response.isError });
+						}
 						fresh = fresh.filter(b => !isJobNotice(b));
 					}
 					// The turn this session's previous reply ended in goes on here.
@@ -409,7 +443,7 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					const priorHistory = !session.historyComplete;
 					const history = held
 						? []
-						: session.turns === 0
+						: session.turns === 0 && priorHistory
 							? messages.slice(0, input.start)
 							: [
 									...(priorHistory ? historyBefore(messages, input.start, session.agySessionId) : []),
@@ -431,7 +465,7 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 						const guide = session.native.context(tools, session.state.mode === "plan");
 						if (guide) prompt.splice(handoff ? 1 : 0, 0, guide);
 					}
-					if (shared && session.origin === "new" && session.turns === 0) {
+					if (shared && session.origin === "new" && priorHistory) {
 						prompt.unshift({ type: "text", text: `<task_context>\n${shared}\n</task_context>\n\n` });
 					}
 					await deps.manager.select(session, { modelId: model.id, ...(level ? { level } : {}) });
@@ -446,7 +480,9 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 					}
 					result = await drive(session, run, undefined, config);
 					if (!result) return;
-					if (handoff?.type === "text") session.lastHandoff = handoff.text;
+					// Interrupted before Antigravity responded: hand the history over again.
+					if (result.outcome === "cancelled" && !result.sawEvent) session.historyComplete = !priorHistory;
+					else if (handoff?.type === "text") session.lastHandoff = handoff.text;
 					payload = result.payload;
 					writer.addUsage(result.usage, session.usage);
 				}
