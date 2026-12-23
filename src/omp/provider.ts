@@ -76,6 +76,9 @@ const MAX_QUESTION_ROUNDS = 8;
 const CONTINUES = "Still running; Antigravity continues with it in the next reply.";
 /** How often a streaming reply checks whether Antigravity only waits on its background work (at most). */
 const WAIT_POLL_MS = 1_000;
+/** How soon a message typed before the reply shows anything is looked for in OMP's queue. */
+const QUEUE_POLL_MS = 25;
+const QUEUE_SETTLE_MS = 250;
 
 export interface ProviderDeps {
 	manager: SessionManager;
@@ -83,6 +86,8 @@ export interface ProviderDeps {
 	loadConfig(cwd: string): AgyConfig;
 	/** UI context of the OMP session that owns `sessionId`. */
 	contextFor(sessionId: string | undefined): ExtensionContext | undefined;
+	/** The context of the session a reply is requested for (its id may be new; see `bindRequest`). */
+	bindRequest(sessionId: string, child: boolean): ExtensionContext | undefined;
 	createStream(): AssistantMessageEventStream;
 	imagesSupported(): boolean;
 	/** OMP's provider-executed tool-call marker, when the host exposes it. */
@@ -94,7 +99,7 @@ export interface ProviderDeps {
 }
 
 /** A running Antigravity turn between two OMP replies, and what it produced meanwhile. */
-interface Detached {
+export interface Detached {
 	session: LiveSession;
 	run: TurnRun;
 	buffer: TurnBuffer;
@@ -106,39 +111,19 @@ interface Detached {
 }
 
 /**
- * One OMP reply. A reply normally carries one Antigravity turn; the turn continues in the next reply
- * when the user steers it (OMP's live steering: the steering message is recorded between the two) or
- * when Antigravity only waits on its background work (the reply ends like an OMP agent's that started
- * background jobs; the jobs wake the next one).
- */
-/** Per runtime pool: the provider is re-registered whenever the roster changes. */
-const DETACHED = new WeakMap<SessionManager, Map<string, Detached>>();
-/** Streaming replies that can take steering now, per OMP session. */
-const STEERABLE = new WeakMap<SessionManager, Map<string, (blocks: ContentBlock[]) => boolean>>();
-
-function registry<T>(map: WeakMap<SessionManager, Map<string, T>>, manager: SessionManager): Map<string, T> {
-	const existing = map.get(manager);
-	if (existing) return existing;
-	const created = new Map<string, T>();
-	map.set(manager, created);
-	return created;
-}
-
-/**
  * Send what the user just typed into the Antigravity turn streaming in `sessionId`, ending the reply
  * there. OMP still queues the message itself; the reply it then requests continues the turn (the
  * message is not sent again). False when no reply can take it now (it is delivered as usual).
  */
 export function steerReply(manager: SessionManager, sessionId: string, blocks: ContentBlock[]): boolean {
-	return registry(STEERABLE, manager).get(sessionId)?.(blocks) ?? false;
+	return manager.steerable.get(sessionId)?.(blocks) ?? false;
 }
 
 /** An abort, model switch or tool hook can end the OMP run without a provider continuation. */
 export function cancelPendingTool(manager: SessionManager, id: string): void {
-	const detached = DETACHED.get(manager);
-	const pending = detached?.get(id);
+	const pending = manager.detached.get(id);
 	if (!pending?.native) return;
-	detached?.delete(id);
+	manager.detached.delete(id);
 	void pending.run.turn.cancel(new AgyError("cancelled", "OMP stopped while handling an MCP request."));
 }
 
@@ -167,14 +152,26 @@ function workerContext(ctx: ExtensionContext): string | undefined {
 	return init.context;
 }
 
+/** Resolves once OMP has queued the message its `input` hook just announced (it does so right after the hook). */
+async function messageQueued(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
+	// Something else is queued already: the new message cannot be told apart, so give it time to join.
+	if (ctx.hasPendingMessages()) return Bun.sleep(QUEUE_SETTLE_MS);
+	while (!signal.aborted && !ctx.hasPendingMessages()) await Bun.sleep(QUEUE_POLL_MS);
+}
+
+/**
+ * One OMP reply. A reply normally carries one Antigravity turn; the turn continues in the next reply
+ * when the user steers it (OMP's live steering: the steering message is recorded between the two) or
+ * when Antigravity only waits on its background work (the reply ends like an OMP agent's that started
+ * background jobs; the jobs wake the next one).
+ */
 export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConfig["streamSimple"]> {
-	const detached = registry(DETACHED, deps.manager);
-	const steerable = registry(STEERABLE, deps.manager);
+	const { detached, steerable } = deps.manager;
 	return (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => {
 		const stream = deps.createStream();
 		const sessionId = options?.sessionId;
 		const side = !sessionId || sessionId.includes(":");
-		const ctx = side ? undefined : deps.contextFor(sessionId);
+		const ctx = side ? undefined : deps.bindRequest(sessionId, options?.parentSessionId !== undefined);
 		const cwd = options?.cwd ?? ctx?.cwd ?? (options?.parentSessionId ? deps.contextFor(options.parentSessionId)?.cwd : undefined) ?? process.cwd();
 		let config: AgyConfig | undefined;
 		let configError: unknown;
@@ -198,7 +195,8 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 
 		/**
 		 * Await the turn's end, or end this reply where the turn moves on to the next one (undefined).
-		 * A reply only ends early once it shows something: OMP fails and retries an empty reply.
+		 * A reply only ends early once it shows something, or once OMP has a message queued to go on
+		 * with: OMP fails and retries an empty reply that nothing follows.
 		 */
 		const drive = async (session: LiveSession, run: TurnRun, held: BackgroundWait | undefined, agyConfig: AgyConfig): Promise<TurnOutcome | undefined> => {
 			const stop = new AbortController();
@@ -224,15 +222,18 @@ export function createStreamSimple(deps: ProviderDeps): NonNullable<ProviderConf
 				split.resolve({ steer: blocks });
 				return true;
 			};
-			/** Typed before the reply shows anything: sent once it does, so the reply never ends empty. */
+			/**
+			 * Typed before the reply shows anything. Antigravity can wait on its work for as long as that
+			 * runs, so this goes in once OMP has the message queued, not only at the next output.
+			 */
 			let early: ContentBlock[] = [];
 			const steerNow = (blocks: ContentBlock[]): boolean => {
 				if (!live() || writer.openQuestions.length > 0) return false;
 				if (writer.hasOutput) return deliver(blocks);
 				if (early.length === 0) {
-					void writer.shown.then(() => {
-						// Not sent when the turn ended first: OMP's own copy of the message is the next input.
-						if (early.length > 0) deliver(early);
+					void Promise.race([writer.shown, ...(ctx ? [messageQueued(ctx, stop.signal)] : [])]).then(() => {
+						// Not sent when the reply ended first: OMP's own copy of the message is the next input.
+						if (early.length > 0 && !stop.signal.aborted) deliver(early);
 						early = [];
 					});
 				}

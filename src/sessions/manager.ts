@@ -28,6 +28,7 @@ import type {
 	SessionUpdate,
 } from "../acp/types.ts";
 import { type AgyConfig, processFingerprint } from "../config/schema.ts";
+import type { Detached } from "../omp/provider.ts";
 import type { DiagnosticSink } from "../diagnostics/logger.ts";
 import { discoverRoster } from "../models/discovery.ts";
 import { type ConfigState, readConfigState } from "../models/roster.ts";
@@ -248,6 +249,10 @@ export class SessionManager {
 	readonly #sessions = new Map<string, LiveSession>();
 	readonly #preparing = new Map<string, Promise<PrepareResult>>();
 	readonly #modeOverrides = new Map<string, string>();
+	/** Turns running between two OMP replies, per OMP session. Kept here: OMP may load the provider module twice. */
+	readonly detached = new Map<string, Detached>();
+	/** Streaming replies that can take steering now, per OMP session. */
+	readonly steerable = new Map<string, (blocks: ContentBlock[]) => boolean>();
 	/**
 	 * Inputs already delivered, per OMP session: key → whether that turn ran Antigravity tools. Kept
 	 * outside LiveSession so a re-run of the same input (OMP /retry or recovery removing the reply) is
@@ -571,6 +576,12 @@ export class SessionManager {
 		this.#deps.onSessionInfo?.(session);
 	}
 
+	/** OMP now requests this session's replies under another id: a mode chosen before still applies. */
+	carryMode(from: string, to: string): void {
+		const mode = this.#modeOverrides.get(from);
+		if (mode !== undefined && !this.#modeOverrides.has(to)) this.#modeOverrides.set(to, mode);
+	}
+
 	async #open(
 		ompSessionId: string,
 		cwd: string,
@@ -722,6 +733,9 @@ export class SessionManager {
 				throw new AgyError("busy", "The previous Antigravity turn has not finished cancelling. Try again shortly, or run `/antigravity restart`.");
 			}
 			session.unsettled = undefined;
+			// Two replies can wait here: the one the user aborted must not take the turn of the next.
+			if (signal?.aborted) throw new AgyError("cancelled", "Cancelled before the prompt was sent");
+			if (session.turn) throw new AgyError("busy", "An Antigravity turn is already running in this session");
 		}
 		const turn = new ActiveTurn(session.runtime, session.agySessionId, sink, config.timeouts, ask, session.native);
 		session.turn = turn;

@@ -34,7 +34,7 @@ import { cancelPendingTool, providerConfig, providerModels, type ProviderDeps, s
 import { buildChildEnv } from "./runtime/process.ts";
 import { probeAgyVersion, resolveAgyBinary, runAgyCommand } from "./runtime/binary.ts";
 import { asAgyError } from "./acp/errors.ts";
-import { type ExtensionState, sessionIdOf } from "./omp/state.ts";
+import { bindRequest, type ExtensionState, sessionIdOf } from "./omp/state.ts";
 import { SessionManager } from "./sessions/manager.ts";
 import { PLUGIN_VERSION } from "./version.ts";
 import { join } from "node:path";
@@ -46,7 +46,8 @@ import { join } from "node:path";
  */
 const EventStreamClass = (PiAi as unknown as { AssistantMessageEventStream: new () => AssistantMessageEventStream }).AssistantMessageEventStream;
 
-const STATE_KEY = Symbol.for("omp-antigravity-acp/state");
+// Per version: OMP can load an updated plugin into a process that still runs the old one.
+const STATE_KEY = Symbol.for(`omp-antigravity-acp/state/${PLUGIN_VERSION}`);
 
 function createState(pi: ExtensionAPI): ExtensionState {
 	const agentDir = typeof pi.pi?.getAgentDir === "function" ? pi.pi.getAgentDir() : defaultAgentDir();
@@ -74,6 +75,7 @@ function createState(pi: ExtensionAPI): ExtensionState {
 		stateDir: directory,
 		lastError: undefined,
 		contexts: new Map(),
+		requestIds: new WeakMap(),
 		cliModels: undefined,
 		startupDiscovery: undefined,
 		mcp: undefined,
@@ -122,6 +124,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		roster: state.roster,
 		loadConfig: cwd => state.loadConfig(cwd).config,
 		contextFor: sessionId => (sessionId ? state.contexts.get(sessionId) : undefined),
+		bindRequest: (sessionId, child) => bindRequest(state, sessionId, child),
 		createStream: () => new EventStreamClass(),
 		imagesSupported: () => state.roster.roster?.images === true,
 		// OMP's own marker for tool calls a provider already executed (used by its Cursor provider);
@@ -163,7 +166,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 		// before_agent_start precedes preflight; turn_start covers in-loop model changes.
 		const scope = findScopedSettings(ctx.cwd);
 		if (scope) syncCompaction(scope, ctx.model?.provider === PROVIDER_ID);
-		const id = sessionIdOf(ctx);
+		const id = sessionIdOf(state, ctx);
 		if (!id) return;
 		state.contexts.set(id, ctx);
 		state.apis.set(id, pi);
@@ -201,10 +204,16 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 			// Recorded as the last error by the manager; a turn or /antigravity doctor reports it.
 		});
 	});
-	pi.on("session_switch", (_event, ctx) => track(ctx));
+	// Another transcript: OMP requests replies under its own id again.
+	const retrack = (ctx: ExtensionContext) => {
+		state.requestIds.delete(ctx.sessionManager);
+		track(ctx);
+	};
+	pi.on("session_switch", (_event, ctx) => retrack(ctx));
+	pi.on("session_branch", (_event, ctx) => retrack(ctx));
 	pi.on("before_agent_start", (_event, ctx) => {
 		track(ctx);
-		const id = sessionIdOf(ctx);
+		const id = sessionIdOf(state, ctx);
 		const workers = id && state.manager.session(id)?.workers;
 		if (workers && workers.count && ctx.model?.provider !== PROVIDER_ID) {
 			ctx.ui.notify(`${workers.count} Antigravity worker(s) may still be active. Check /antigravity status before dispatching replacements.`, "warning");
@@ -219,7 +228,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 	pi.on("input", (event, ctx) => {
 		if (ctx.model?.provider !== PROVIDER_ID || event.images?.length) return undefined;
 		const text = event.text.trim();
-		const id = sessionIdOf(ctx);
+		const id = sessionIdOf(state, ctx);
 		if (!id || !text) return undefined;
 		// OMP's /compact on an Antigravity model runs Antigravity's own /compact (it owns the context).
 		if (text === "/compact" || text.startsWith("/compact ")) {
@@ -235,7 +244,7 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 	// OMP's plan mode on an Antigravity model is Antigravity's plan mode; leaving it restores the previous mode.
 	pi.on("mode_changed", (event, ctx) => {
 		if (ctx.model?.provider !== PROVIDER_ID) return;
-		const id = sessionIdOf(ctx);
+		const id = sessionIdOf(state, ctx);
 		const was = event.previous.plan.status === "active";
 		const now = event.state.plan.status === "active";
 		if (!id || was === now) return;
@@ -257,18 +266,18 @@ export default function antigravityAcp(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
-		const id = sessionIdOf(ctx);
+		const id = sessionIdOf(state, ctx);
 		if (id) cancelPendingTool(state.manager, id);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		const scope = findScopedSettings(ctx.cwd);
 		if (scope) syncCompaction(scope, undefined);
-		const id = sessionIdOf(ctx);
+		const id = sessionIdOf(state, ctx);
 		if (id) {
 			cancelPendingTool(state.manager, id);
 			state.manager.release(id);
-			state.contexts.delete(id);
+			for (const [key, known] of state.contexts) if (known.sessionManager === ctx.sessionManager) state.contexts.delete(key);
 			state.apis.delete(id);
 			state.titles.delete(id);
 			state.modeBeforePlan.delete(id);

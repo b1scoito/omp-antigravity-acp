@@ -48,6 +48,7 @@ async function setup(prompts: Record<string, unknown[]>, timeouts: Partial<AgyCo
 	const ctx = {
 		cwd,
 		ui: { setWorkingMessage() {}, notify() {} },
+		hasPendingMessages: () => false,
 		sessionManager: { getBranch: () => branch.map(entry => (typeof entry === "function" ? entry(cwd) : entry)), getAdditionalDirectories: () => [] },
 		startAsyncJob(label: string, run: (job: { jobId: string; signal: AbortSignal; isShutdown(): boolean; reportProgress(): Promise<void> }) => Promise<string>) {
 			const id = `job-${jobs.length + 1}`;
@@ -87,6 +88,7 @@ function runReply(
 		roster: deps.h.roster,
 		loadConfig: () => deps.config,
 		contextFor: () => deps.ctx,
+		bindRequest: () => deps.ctx,
 		createStream: () => ({ push: (event: AssistantMessageEvent) => deps.sink.push(event) }) as unknown as AssistantMessageEventStream,
 		imagesSupported: () => false,
 		executedMarker: MARKER,
@@ -368,6 +370,29 @@ describe("replies across one Antigravity turn", () => {
 		expect(textOf(one.message)).toBe("Working on it.");
 		const two = await runReply(deps, [first, one.message, user("use tabs", 2)]);
 		expect(textOf(two.message)).toBe("Switched to tabs.");
+		expect(prompts(deps.record)).toBe(2);
+	});
+
+	test("steering a reply that shows nothing goes in once OMP has the message queued, however long Antigravity stays quiet", async () => {
+		const deps = await setup({
+			"long task": [{ sleep: 60_000 }, chunk("Much later.", "step-1"), endTurn],
+			"use tabs": [chunk("Switched to tabs.", "step-3"), endTurn],
+		});
+		let queued = false;
+		deps.ctx.hasPendingMessages = () => queued;
+		const first = user("long task", 1);
+		const pending = runReply(deps, [first]);
+		for (let i = 0; i < 250 && !deps.h.manager.session("omp-1")?.turn; i++) await Bun.sleep(10);
+		expect(steerReply(deps.h.manager, "omp-1", [{ type: "text", text: "use tabs" }])).toBe(true);
+		queued = true;
+		const one = await pending;
+		expect(one.message.stopReason).toBe("stop");
+		expect(textOf(one.message)).toBe("");
+		expect(isAgyPayload(one.message.providerPayload)).toBe(true);
+		queued = false;
+		const two = await runReply(deps, [first, one.message, user("use tabs", 2)]);
+		expect(textOf(two.message)).toBe("Switched to tabs.");
+		// Sent once, while the turn ran.
 		expect(prompts(deps.record)).toBe(2);
 	});
 

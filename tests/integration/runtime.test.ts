@@ -179,6 +179,27 @@ describe("turns", () => {
 		expect(next.outcome).toBe("completed");
 	});
 
+	test("a reply aborted while the cancelled turn settles does not take the turn of the reply after it", async () => {
+		const h = start({ ignoreCancel: true, prompts: { long: [{ sleep: 700 }, endTurn], third: [chunk("Third."), endTurn] } });
+		const cwd = tempDir().path;
+		const config = testConfig({}, { cancelGraceMs: 500 });
+		const { session } = await h.manager.prepare("omp-1", cwd, undefined, config);
+		const abortFirst = new AbortController();
+		const first = h.manager.runTurn(session, text("long"), "k1", new RecordingSink(), denyAll, abortFirst.signal, config);
+		abortFirst.abort();
+		await first;
+		expect(session.unsettled).toBeDefined();
+		const abortSecond = new AbortController();
+		const second = h.manager.startTurn(session, text("second"), "k2", new RecordingSink(), denyAll, abortSecond.signal, config);
+		const sink = new RecordingSink();
+		const third = h.manager.startTurn(session, text("third"), "k3", sink, denyAll, undefined, config);
+		abortSecond.abort();
+		await expect(second).rejects.toMatchObject({ kind: "cancelled" });
+		const run = await third;
+		expect(session.turn).toBe(run.turn);
+		expect((await run.done).finalText).toBe("Third.");
+	});
+
 	test("a runtime that ignores session/cancel leaves the session unsettled; the next turn does not overlap it", async () => {
 		const h = start({ ignoreCancel: true, prompts: { long: [{ sleep: 30_000 }, endTurn] } });
 		const cwd = tempDir().path;

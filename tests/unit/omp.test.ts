@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import type { RequestPermissionRequest } from "../../src/acp/types.ts";
 import { type ApprovalSettings, decideApproval } from "../../src/omp/approval-policy.ts";
 import { createPermissionAsker, describeRequest } from "../../src/omp/permissions.ts";
+import { bindRequest, type ExtensionState, sessionIdOf } from "../../src/omp/state.ts";
 import { MessageWriter } from "../../src/omp/writer.ts";
 import type { AgyPayload } from "../../src/sessions/manager.ts";
 import type { ToolEvent } from "../../src/sessions/turn.ts";
@@ -634,6 +635,40 @@ describe("asking Antigravity's questions", () => {
 		const ctx = ui({ select: async () => picks.shift(), input: async () => picks.shift() });
 		const answers = await askUser(ctx, [question, { id: "q2", question: "Why?", options: [] }], undefined);
 		expect(answerPrompt(answers ?? [])).toBe("Which?\nA\n\nWhy?\nfree text");
+	});
+});
+
+describe("sessions whose request id is not their transcript id", () => {
+	const session = (id: string, kind: "main" | "sub" = "main", continuationOf?: string) =>
+		({ agent: { kind }, sessionManager: { getSessionId: () => id, getHeader: () => ({ continuationOf }) } }) as unknown as ExtensionContext;
+	const stateWith = (...contexts: ExtensionContext[]) => {
+		const carried: string[][] = [];
+		const state = {
+			contexts: new Map(contexts.map(c => [c.sessionManager.getSessionId(), c])),
+			requestIds: new WeakMap(),
+			apis: new Map(),
+			titles: new Map(),
+			modeBeforePlan: new Map(),
+			manager: { carryMode: (from: string, to: string) => carried.push([from, to]) },
+		} as unknown as ExtensionState;
+		return { state, carried };
+	};
+
+	test("a session OMP moved to a new file is found under its old id, by later handlers too", () => {
+		const moved = session("new", "main", "old");
+		const { state, carried } = stateWith(session("other"), moved);
+		expect(bindRequest(state, "old", false)).toBe(moved);
+		// Each handler gets a fresh context object over the same session manager.
+		expect(sessionIdOf(state, { ...moved } as ExtensionContext)).toBe("old");
+		expect(carried).toEqual([["new", "old"]]);
+	});
+
+	test("an unknown id (/fresh) belongs to the only main session, never to a child or a guess between two", () => {
+		const main = session("main");
+		const child = session("child", "sub");
+		expect(bindRequest(stateWith(main, child).state, "fresh", false)).toBe(main);
+		expect(bindRequest(stateWith(main, child).state, "fresh", true)).toBeUndefined();
+		expect(bindRequest(stateWith(main, session("second")).state, "fresh", false)).toBeUndefined();
 	});
 });
 

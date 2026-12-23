@@ -101,7 +101,7 @@ async function menu(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionComma
 }
 
 async function dispatch(pi: ExtensionAPI, state: ExtensionState, ctx: ExtensionCommandContext, sub: string, rest: string): Promise<void> {
-	const ompSessionId = sessionIdOf(ctx);
+	const ompSessionId = sessionIdOf(state, ctx);
 	if (ompSessionId) state.contexts.set(ompSessionId, ctx);
 	switch (sub) {
 		case "":
